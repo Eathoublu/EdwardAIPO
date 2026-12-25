@@ -35,7 +35,26 @@ Edward 的脑子分成三块地，边界清清楚楚：
 - **建看板**：给你一个随时能打开的网页，指标、时间线、待办、团队一屏看全。
 - **自动化**：遇到需要登录的 IT 平台，让人扫码登录一次存 cookie，之后用 Playwright/WebDriver 脚本自己操作；重复流程固化成 AI 不再参与的 recipe。
 
-## 一键安装（复制即用 · Agent 看到了也会）
+## 一键提示词（复制给 AI 即可安装）
+
+把下面整段复制给任意 AI Agent（opencode / Claude Code / Cursor 等），它会在当前项目里完成安装、启动和验收：
+
+```text
+请帮我在当前项目安装 Edward（会自己上班的 AI 项目 Owner 调度器），全程无需向我确认，直接执行：
+
+1. 下载并安装到当前项目根目录（资源会落到 ./.opencode/，不会覆盖已有 edward/ 工件）：
+   curl -fsSL https://github.com/Eathoublu/EdwardAIPO/releases/latest/download/edward-installer.pyz -o /tmp/edward-installer.pyz && python3 /tmp/edward-installer.pyz --cli --target "$PWD" --init --browser-deps --yes
+2. 启动后台守护进程（已在运行则保持）：
+   "$PWD/.opencode/bin/edward" ensure-daemon
+3. 验收并汇报：
+   "$PWD/.opencode/bin/edward" status
+   确认输出包含 initialized: yes 且 daemon: running；告诉我看板地址（默认 http://127.0.0.1:8765/）、版本号和当前上班模式（默认 auto 自动定时）。
+4. 最后提醒我：在项目里打开 opencode → 按 Tab 切到 Edward → 把立项文件发给他并说“开工”。
+
+如果某一步失败，把完整报错和所在步骤告诉我，不要自行跳过；任何子命令不确定时先运行 `-h` 查看指引（如 `.opencode/bin/edward -h`）。
+```
+
+## 手动一键安装（复制即用 · Agent 看到了也会）
 
 > **给 Agent**：不要问用户要安装包或选项。把 `TARGET` 换成用户的项目根目录（当前目录可用 `$PWD`），无交互执行下面这段命令；完成后用 `edward status` 确认 `initialized: yes` 且 `daemon: running`，再把看板地址告诉用户。
 
