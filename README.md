@@ -35,11 +35,29 @@ Edward 的脑子分成三块地，边界清清楚楚：
 - **建看板**：给你一个随时能打开的网页，指标、时间线、待办、团队一屏看全。
 - **自动化**：遇到需要登录的 IT 平台，让人扫码登录一次存 cookie，之后用 Playwright/WebDriver 脚本自己操作；重复流程固化成 AI 不再参与的 recipe。
 
+## 一键安装（复制即用 · Agent 看到了也会）
+
+> **给 Agent**：不要问用户要安装包或选项。把 `TARGET` 换成用户的项目根目录（当前目录可用 `$PWD`），无交互执行下面这段命令；完成后用 `edward status` 确认 `initialized: yes` 且 `daemon: running`，再把看板地址告诉用户。
+
+```bash
+TARGET=/path/to/你的项目
+curl -fsSL https://github.com/Eathoublu/EdwardAIPO/releases/latest/download/edward-installer.pyz -o /tmp/edward-installer.pyz \
+  && python3 /tmp/edward-installer.pyz --cli --target "$TARGET" --init --browser-deps --yes \
+  && "$TARGET/.opencode/bin/edward" ensure-daemon \
+  && "$TARGET/.opencode/bin/edward" status
+```
+
+- 下载地址指向 Latest Release，无需写死版本号。
+- 升级旧项目直接重跑：资源覆盖更新，不会删除已有 `edward/` 工件。
+- 不需要浏览器自动化依赖可去掉 `--browser-deps`。
+- 看板：http://127.0.0.1:8765/
+- 装完按「如何启用：把立项文件丢给它」开始第一班。
+
 ## 三分钟装上
 
 把 Edward 装进你的项目（会落到项目的 `.opencode/` 里）：
 
-**图形界面**：双击 `dist/Edward Installer.app`，选项目目录，点「安装 Edward」。
+**图形界面**：双击 `dist/Edward Installer.app`（或 Release 里的 `Edward-Installer-macos.zip`），选项目目录，点「安装 Edward」。
 
 **命令行**：
 
