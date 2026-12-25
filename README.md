@@ -6,6 +6,10 @@
 
 它不蹲在聊天框里等你开口，而是一个自带闹钟的项目负责人：到点自己上班、读目标、推计划、拉团队、盯 KPI、做看板、写完报告，再给自己定下一次闹钟下班。你只需要在它汇报后回一句话，剩下的交给它。
 
+[![Edward 上班演示](demo-vid/demo.gif)](https://raw.githubusercontent.com/Eathoublu/EdwardAIPO/main/demo-vid/demo.mp4)
+
+> 点开看 1080p 完整演示；README 内嵌 GIF 预览（GitHub 不支持直接内嵌仓库里的 MP4）。
+
 ## 它和普通 Agent 差在哪
 
 - 普通 Agent：对**过程**负责。你问一句，它答一句。

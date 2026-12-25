@@ -1,0 +1,693 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=1920, initial-scale=1">
+<title>Edward — 会自己上班的 AI 项目 Owner</title>
+<style>
+  :root{
+    --bg:#04060c;
+    --ink:#eaf2ff;
+    --muted:#93a6c2;
+    --dim:#63758f;
+    --cyan:#5ee7ff;
+    --violet:#8a6bff;
+    --amber:#ffb454;
+    --green:#4ade9b;
+    --pink:#ff6b9d;
+    --line:rgba(255,255,255,.10);
+    --mono:"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{width:1920px;height:1080px;overflow:hidden;background:#000}
+  body{
+    font-family:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",-apple-system,sans-serif;
+    color:var(--ink);
+    -webkit-font-smoothing:antialiased;
+    text-rendering:optimizeLegibility;
+  }
+  #stage{
+    position:relative;width:1920px;height:1080px;overflow:hidden;
+    background:
+      radial-gradient(1200px 720px at 18% 8%, rgba(94,231,255,.11), transparent 62%),
+      radial-gradient(1050px 820px at 86% 92%, rgba(138,107,255,.13), transparent 62%),
+      radial-gradient(760px 560px at 55% 40%, rgba(74,222,155,.05), transparent 62%),
+      var(--bg);
+  }
+
+  /* ---------- background layers ---------- */
+  .bg-grid{
+    position:absolute;inset:-12%;
+    background-image:
+      linear-gradient(rgba(255,255,255,.05) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,.05) 1px, transparent 1px);
+    background-size:84px 84px;
+    -webkit-mask-image:radial-gradient(ellipse at center, #000 22%, rgba(0,0,0,.45) 52%, transparent 78%);
+    mask-image:radial-gradient(ellipse at center, #000 22%, rgba(0,0,0,.45) 52%, transparent 78%);
+    opacity:.55;
+  }
+  .blob{position:absolute;border-radius:50%;filter:blur(90px);opacity:.5;mix-blend-mode:screen;will-change:transform}
+  .b1{width:760px;height:760px;background:radial-gradient(circle, rgba(94,231,255,.5), transparent 68%)}
+  .b2{width:860px;height:860px;background:radial-gradient(circle, rgba(138,107,255,.5), transparent 68%)}
+  .b3{width:560px;height:560px;background:radial-gradient(circle, rgba(74,222,155,.32), transparent 68%)}
+  .particle{position:absolute;border-radius:50%;background:rgba(180,225,255,.85);box-shadow:0 0 8px rgba(94,231,255,.8)}
+  .vignette{position:absolute;inset:0;background:radial-gradient(ellipse at center, transparent 42%, rgba(0,0,0,.55) 100%);pointer-events:none}
+  .scan{position:absolute;inset:0;background:repeating-linear-gradient(0deg, rgba(255,255,255,.022) 0 1px, transparent 1px 3px);opacity:.5;pointer-events:none}
+  #fade{position:absolute;inset:0;background:#000;opacity:1;z-index:45;pointer-events:none}
+
+  /* ---------- scene shell ---------- */
+  .scene{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;opacity:0;visibility:hidden;will-change:opacity}
+  .cam{position:relative;width:1560px;will-change:transform}
+  .s1 .cam{width:1740px;display:flex;flex-direction:column;align-items:center}
+  .eyebrow{font-family:var(--mono);font-size:16px;letter-spacing:.42em;color:var(--cyan);opacity:.9;text-transform:uppercase}
+  h2{font-size:62px;font-weight:800;letter-spacing:-1.2px;line-height:1.12}
+  h2 em{font-style:normal;background:linear-gradient(100deg,var(--cyan),var(--violet));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .muted{color:var(--muted)}
+
+  /* ---------- scene 1 : hero ---------- */
+  .s1 .badge{display:inline-flex;align-items:center;gap:14px;padding:10px 20px;border:1px solid rgba(94,231,255,.28);border-radius:999px;font-family:var(--mono);font-size:15px;letter-spacing:.28em;color:#bfe9ff;background:rgba(94,231,255,.06);box-shadow:0 0 34px rgba(94,231,255,.14) inset}
+  .s1 .badge i{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 12px var(--green)}
+  .logo-wrap{position:relative;margin:34px 0 8px;display:flex;align-items:center;justify-content:center;height:300px;width:100%}
+  .hero-ghost{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);font-size:320px;font-weight:900;letter-spacing:.14em;color:transparent;-webkit-text-stroke:1px rgba(255,255,255,.055);white-space:nowrap;pointer-events:none}
+  .hero-word{position:relative;display:flex;font-size:236px;font-weight:900;letter-spacing:.055em;line-height:1;background:linear-gradient(100deg,#ffffff 8%,#a7ecff 32%,#c6b8ff 55%,#ffffff 82%,#9fe9ff 100%);background-size:220% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;filter:drop-shadow(0 20px 70px rgba(94,231,255,.22))}
+  .hero-word span{display:inline-block;will-change:transform}
+  .hero-sub{font-size:52px;font-weight:700;letter-spacing:.02em;margin-top:6px}
+  .hero-sub em{font-style:normal;position:relative;color:#eaf2ff}
+  .hero-sub em::after{content:"";position:absolute;left:-.04em;right:-.04em;bottom:.02em;height:.38em;background:linear-gradient(90deg,rgba(94,231,255,.55),rgba(138,107,255,.45));z-index:-1;border-radius:5px;transform:skewX(-8deg)}
+  .hero-line{margin-top:30px;font-size:30px;color:#c6d4e8;letter-spacing:.01em}
+  .hero-line .hl{color:#04121a;background:linear-gradient(100deg,var(--cyan),#a6f4ff);padding:2px 12px;border-radius:8px;font-weight:800;box-shadow:0 0 30px rgba(94,231,255,.4)}
+  .chips{display:flex;gap:16px;margin-top:44px}
+  .chips span{font-family:var(--mono);font-size:19px;letter-spacing:.1em;color:#a9c0dc;padding:10px 22px;border:1px solid var(--line);border-radius:10px;background:rgba(255,255,255,.03)}
+
+  /* ---------- scene 2 : clock ---------- */
+  .two-col{display:grid;grid-template-columns:560px 1fr;gap:90px;align-items:center}
+  .clock-side{display:flex;flex-direction:column;align-items:center}
+  .clock{position:relative;width:440px;height:440px;border-radius:50%;
+    background:radial-gradient(circle at 50% 38%, rgba(94,231,255,.14), rgba(6,10,20,.92) 68%);
+    border:1px solid rgba(94,231,255,.28);
+    box-shadow:0 0 90px rgba(94,231,255,.18), 0 0 0 1px rgba(255,255,255,.03) inset, 0 0 70px rgba(94,231,255,.10) inset}
+  .clock-ticks{position:absolute;inset:0;width:100%;height:100%}
+  .clock-face{position:absolute;inset:0}
+  .hand{position:absolute;left:50%;bottom:50%;transform-origin:50% 100%;border-radius:10px;transform:translateX(-50%)}
+  .hand.hour{width:12px;height:112px;background:linear-gradient(0deg,#dfeeff,#9fb8d6)}
+  .hand.minute{width:7px;height:158px;background:linear-gradient(0deg,#eaf9ff,#5ee7ff);box-shadow:0 0 18px rgba(94,231,255,.5)}
+  .hand.second{width:3px;height:182px;background:var(--amber);box-shadow:0 0 16px rgba(255,180,84,.9)}
+  .hand.second::after{content:"";position:absolute;left:50%;top:100%;width:34px;height:3px;background:var(--amber);transform:translateX(-50%);border-radius:3px;box-shadow:0 0 16px rgba(255,180,84,.9)}
+  .clock-center{position:absolute;left:50%;top:50%;width:26px;height:26px;border-radius:50%;transform:translate(-50%,-50%);background:radial-gradient(circle,#fff,#7fd8ff 55%,#2a90b8);box-shadow:0 0 24px rgba(94,231,255,.9)}
+  .clock-badge{position:absolute;left:50%;top:64%;transform:translateX(-50%);font-family:var(--mono);font-size:15px;letter-spacing:.3em;color:#9fd7ef}
+  .orbit{position:absolute;inset:-26px;border-radius:50%;border:1px dashed rgba(94,231,255,.18)}
+  .orbit::before{content:"";position:absolute;top:-5px;left:50%;width:10px;height:10px;border-radius:50%;background:var(--cyan);box-shadow:0 0 16px var(--cyan);transform:translateX(-50%)}
+  .clock-caption{margin-top:30px;font-family:var(--mono);font-size:20px;letter-spacing:.34em;color:var(--dim)}
+  .shift-side h2{margin-top:22px}
+  .shift-side .lead{margin-top:18px;font-size:26px;color:var(--muted)}
+  .flow{position:relative;margin-top:44px;display:grid;grid-template-columns:1fr 1fr;gap:22px 30px}
+  .flow::before{content:"";position:absolute;left:27px;top:16px;bottom:16px;width:2px;background:linear-gradient(180deg,var(--cyan),rgba(138,107,255,.1));opacity:.35}
+  .flow-item{position:relative;display:flex;gap:18px;padding:16px 20px;border:1px solid var(--line);border-radius:14px;background:linear-gradient(120deg,rgba(255,255,255,.045),rgba(255,255,255,.015));will-change:transform}
+  .flow-item .n{flex:0 0 auto;width:26px;height:26px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-family:var(--mono);font-size:13px;color:#031017;background:linear-gradient(135deg,var(--cyan),#8fe9ff);font-weight:700;box-shadow:0 0 16px rgba(94,231,255,.5)}
+  .flow-item b{display:block;font-size:24px;letter-spacing:.02em}
+  .flow-item small{display:block;margin-top:5px;font-size:17px;color:var(--dim)}
+
+  /* ---------- scene 3 : compare ---------- */
+  .s3 .cam{text-align:center}
+  .compare{display:flex;align-items:stretch;justify-content:center;gap:0;margin-top:58px}
+  .cmp-card{position:relative;width:610px;min-height:420px;padding:52px 48px;border-radius:26px;text-align:left;border:1px solid var(--line);background:rgba(255,255,255,.028);will-change:transform}
+  .cmp-card .tag{font-family:var(--mono);font-size:15px;letter-spacing:.3em;color:var(--dim)}
+  .cmp-card .big{margin-top:22px;font-size:46px;font-weight:800;line-height:1.2}
+  .cmp-card .big span{color:var(--muted)}
+  .cmp-card p{margin-top:22px;font-size:22px;line-height:1.7;color:var(--muted)}
+  .cmp-card .meter{margin-top:38px;height:8px;border-radius:99px;background:rgba(255,255,255,.07);overflow:hidden}
+  .cmp-card .meter i{display:block;height:100%;width:0;border-radius:99px;background:linear-gradient(90deg,#5b6a84,#8797b0)}
+  .cmp-card.normal{opacity:.9}
+  .cmp-card.normal .big span{color:#8ea0bb}
+  .cmp-card.edward{border-color:rgba(94,231,255,.42);background:linear-gradient(155deg,rgba(138,107,255,.17),rgba(94,231,255,.06));box-shadow:0 30px 120px rgba(94,231,255,.16), 0 0 40px rgba(138,107,255,.12) inset}
+  .cmp-card.edward .tag{color:var(--cyan)}
+  .cmp-card.edward .big span{background:linear-gradient(100deg,var(--cyan),var(--violet));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .cmp-card.edward .meter i{background:linear-gradient(90deg,var(--cyan),var(--violet));box-shadow:0 0 20px rgba(94,231,255,.6)}
+  .checks{display:flex;gap:12px;margin-top:34px;flex-wrap:wrap}
+  .checks li{list-style:none;font-size:19px;color:#cfe0f4;padding:8px 16px;border-radius:999px;border:1px solid rgba(94,231,255,.3);background:rgba(94,231,255,.07)}
+  .vs{position:relative;z-index:3;width:96px;flex:0 0 96px;display:flex;align-items:center;justify-content:center}
+  .vs span{width:82px;height:82px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-family:var(--mono);font-weight:800;font-size:24px;letter-spacing:.04em;color:#eaf2ff;background:linear-gradient(150deg,#141a2a,#0a0e18);border:1px solid rgba(255,255,255,.18);box-shadow:0 0 50px rgba(94,231,255,.18);will-change:transform}
+  .s3 .foot{margin-top:42px;font-size:27px;color:#c3d4e8}
+  .s3 .foot b{color:var(--cyan)}
+
+  /* ---------- scene 4 : domains ---------- */
+  .s4 .cam{text-align:center}
+  .domains{position:relative;display:grid;grid-template-columns:repeat(3,1fr);gap:30px;margin-top:64px;text-align:left}
+  .domains::before{content:"";position:absolute;left:6%;right:6%;top:50%;height:1px;background:linear-gradient(90deg,transparent,rgba(94,231,255,.4),rgba(138,107,255,.4),transparent);opacity:.6}
+  .domain{position:relative;min-height:430px;padding:44px 40px;border-radius:24px;border:1px solid var(--line);background:linear-gradient(165deg,rgba(255,255,255,.055),rgba(255,255,255,.015));display:flex;flex-direction:column;will-change:transform}
+  .domain .dnum{font-family:var(--mono);font-size:15px;letter-spacing:.34em;color:var(--dim)}
+  .domain .dpath{font-family:var(--mono);font-size:30px;font-weight:700;letter-spacing:.02em;margin-top:26px;color:var(--cyan)}
+  .domain h3{font-size:42px;font-weight:800;margin-top:16px;letter-spacing:-.5px}
+  .domain p{margin-top:18px;font-size:21px;line-height:1.7;color:var(--muted)}
+  .domain .dtag{margin-top:auto;align-self:flex-start;font-family:var(--mono);font-size:14px;letter-spacing:.22em;color:#b8cbe2;padding:7px 14px;border-radius:8px;border:1px solid var(--line);background:rgba(255,255,255,.04)}
+  .domain.exec{border-color:rgba(94,231,255,.5);background:linear-gradient(165deg,rgba(94,231,255,.15),rgba(138,107,255,.06));box-shadow:0 28px 110px rgba(94,231,255,.16)}
+  .domain.exec .dpath{background:linear-gradient(100deg,var(--cyan),var(--violet));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .domain.exec .dtag{border-color:rgba(94,231,255,.4);color:#d7f6ff}
+
+  /* ---------- scene 5 : operations ---------- */
+  .ops{display:grid;grid-template-columns:390px 1fr;gap:80px;align-items:center}
+  .ops-ring{position:relative;width:360px;height:360px;border-radius:50%;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;
+    background:radial-gradient(circle,rgba(94,231,255,.12),rgba(6,10,20,.9) 68%);
+    border:1px solid rgba(94,231,255,.24);box-shadow:0 0 90px rgba(94,231,255,.14)}
+  .ops-ring .ring2{position:absolute;inset:22px;border-radius:50%;border:1px dashed rgba(138,107,255,.35)}
+  .ops-ring .ring3{position:absolute;inset:-18px;border-radius:50%;border:1px dashed rgba(94,231,255,.16)}
+  .ops-ring .lab{font-family:var(--mono);font-size:16px;letter-spacing:.36em;color:var(--dim)}
+  .ops-ring .big{font-size:60px;font-weight:900;letter-spacing:.04em;margin:10px 0 4px;background:linear-gradient(100deg,#fff,#9fe9ff);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .ops-ring .sub{font-size:20px;color:var(--muted)}
+  .ops-ring .dot{position:absolute;width:10px;height:10px;border-radius:50%;background:var(--cyan);box-shadow:0 0 16px var(--cyan)}
+  .ops-list{display:flex;flex-direction:column;gap:16px}
+  .op{position:relative;display:flex;align-items:center;gap:24px;padding:20px 28px;border-radius:16px;border:1px solid var(--line);background:linear-gradient(100deg,rgba(255,255,255,.05),rgba(255,255,255,.012));overflow:hidden;will-change:transform}
+  .op::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:linear-gradient(180deg,var(--cyan),var(--violet))}
+  .op .oi{font-family:var(--mono);font-size:15px;color:var(--dim);letter-spacing:.1em;width:30px}
+  .op b{font-size:27px;font-weight:800;min-width:110px}
+  .op .hl{color:#c7d8ee;font-size:20px;line-height:1.5}
+  .op .hl code{font-family:var(--mono);font-size:18px;color:var(--cyan);background:rgba(94,231,255,.1);padding:2px 8px;border-radius:6px}
+
+  /* ---------- scene 6 : install ---------- */
+  .s6 .cam{text-align:left}
+  .install{display:grid;grid-template-columns:1.3fr .72fr;gap:34px;align-items:stretch;margin-top:46px}
+  .terminal{border-radius:18px;border:1px solid rgba(255,255,255,.12);background:linear-gradient(180deg,rgba(10,14,24,.96),rgba(5,8,15,.98));box-shadow:0 30px 100px rgba(0,0,0,.5);overflow:hidden;will-change:transform}
+  .term-bar{display:flex;align-items:center;gap:9px;padding:16px 20px;border-bottom:1px solid rgba(255,255,255,.07);background:rgba(255,255,255,.025)}
+  .term-bar i{width:12px;height:12px;border-radius:50%}
+  .term-bar .r{background:#ff5f57}.term-bar .y{background:#febc2e}.term-bar .g{background:#28c840}
+  .term-bar span{margin-left:14px;font-family:var(--mono);font-size:15px;color:#6f8199;letter-spacing:.08em}
+  .term-body{padding:34px 38px;font-family:var(--mono);font-size:23px;line-height:2.05;min-height:420px}
+  .tline{white-space:pre-wrap;word-break:break-word;min-height:1.4em}
+  .tline .prompt{color:var(--cyan)}
+  .tline .cmd{color:#eaf2ff}
+  .tline .cmt{color:#5f7288}
+  .tline .ok{color:var(--green)}
+  .tline .url{color:var(--amber)}
+  .caret{display:inline-block;width:.6em;height:1.05em;vertical-align:-.16em;background:var(--cyan);box-shadow:0 0 12px var(--cyan);margin-left:2px}
+  .dash-card{align-self:center;border-radius:18px;border:1px solid rgba(94,231,255,.28);background:linear-gradient(165deg,rgba(94,231,255,.12),rgba(8,12,22,.95));box-shadow:0 30px 100px rgba(94,231,255,.12);padding:26px 28px;will-change:transform}
+  .dash-head{display:flex;align-items:center;justify-content:space-between;font-family:var(--mono);font-size:14px;letter-spacing:.16em;color:#9fd9f0}
+  .dash-head .live{display:flex;align-items:center;gap:8px;color:var(--green)}
+  .dash-head .live i{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 12px var(--green)}
+  .dash-kpis{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:20px}
+  .kpi{padding:14px 16px;border-radius:12px;border:1px solid rgba(255,255,255,.09);background:rgba(255,255,255,.035)}
+  .kpi .k{font-family:var(--mono);font-size:12px;letter-spacing:.14em;color:#7f93ad}
+  .kpi .v{font-size:30px;font-weight:800;margin-top:4px;color:#eaf7ff}
+  .kpi .v small{font-size:15px;color:var(--dim);font-weight:500}
+  .mini-bars{display:flex;align-items:flex-end;gap:7px;height:74px;margin-top:20px}
+  .mini-bars i{flex:1;background:linear-gradient(180deg,var(--cyan),rgba(138,107,255,.35));border-radius:4px 4px 0 0;opacity:.85}
+  .dash-url{margin-top:16px;font-family:var(--mono);font-size:15px;color:#9fd9f0;text-align:center;letter-spacing:.04em}
+  .dash-url b{color:var(--amber)}
+
+  /* ---------- scene 7 : human ---------- */
+  .s7 .cam{text-align:center}
+  .human h2{margin-top:22px;font-size:56px}
+  .huge{font-size:92px;font-weight:900;letter-spacing:-1px;line-height:1.18;margin-top:26px}
+  .huge span{background:linear-gradient(100deg,var(--cyan),var(--violet));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .human .lead{margin-top:26px;font-size:26px;color:var(--muted)}
+  .reply{width:820px;margin:44px auto 0;border-radius:18px;border:1px solid rgba(255,255,255,.14);background:linear-gradient(160deg,rgba(255,255,255,.06),rgba(255,255,255,.015));text-align:left;overflow:hidden;will-change:transform}
+  .reply-head{padding:14px 22px;border-bottom:1px solid rgba(255,255,255,.08);font-family:var(--mono);font-size:15px;letter-spacing:.1em;color:#7f93ad;display:flex;justify-content:space-between}
+  .reply-body{padding:26px 24px;font-size:26px;color:#eaf2ff;min-height:104px;display:flex;align-items:center}
+  .reply-body .enter{margin-left:auto;font-family:var(--mono);font-size:14px;color:var(--dim);border:1px solid var(--line);border-radius:8px;padding:6px 12px;letter-spacing:.06em}
+
+  /* ---------- scene 8 : outro ---------- */
+  .s8 .cam{display:flex;flex-direction:column;align-items:center;text-align:center}
+  .logo-plate{position:relative;border-radius:26px;overflow:hidden;border:1px solid rgba(255,255,255,.14);box-shadow:0 40px 140px rgba(94,231,255,.18), 0 0 90px rgba(138,107,255,.14);will-change:transform}
+  .logo-plate img{display:block;width:1020px;filter:saturate(.9) contrast(1.05) brightness(1.05)}
+  .logo-plate::after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,transparent 60%,rgba(4,6,12,.55));pointer-events:none}
+  .outro-title{margin-top:44px;font-size:66px;font-weight:900;letter-spacing:.06em;background:linear-gradient(100deg,#fff,#a7ecff 45%,#c6b8ff);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .outro-line{margin-top:16px;font-size:32px;color:#c8d8ec}
+  .outro-sub{margin-top:14px;font-size:23px;color:var(--dim);letter-spacing:.02em}
+  .outro-strip{display:flex;gap:18px;margin-top:34px;font-family:var(--mono);font-size:16px;letter-spacing:.2em;color:#7f93ad}
+  .outro-strip span{padding:8px 16px;border:1px solid var(--line);border-radius:999px}
+
+  /* ---------- hud ---------- */
+  .hud{position:absolute;left:62px;right:62px;bottom:34px;display:flex;justify-content:space-between;align-items:center;font-family:var(--mono);font-size:15px;letter-spacing:.22em;color:rgba(170,195,225,.5);z-index:50}
+  .hud .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--cyan);box-shadow:0 0 10px var(--cyan);margin-right:12px;vertical-align:2px}
+  .progress{position:absolute;left:0;bottom:0;height:4px;width:0;background:linear-gradient(90deg,var(--cyan),var(--violet));box-shadow:0 0 22px rgba(94,231,255,.7);z-index:60}
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="bg-grid" id="bgGrid"></div>
+  <div class="blob b1" id="blob1"></div>
+  <div class="blob b2" id="blob2"></div>
+  <div class="blob b3" id="blob3"></div>
+  <div id="particles"></div>
+  <div class="vignette"></div>
+  <div class="scan"></div>
+
+  <!-- ================= SCENE 1 : HERO ================= -->
+  <section class="scene s1" id="s1">
+    <div class="cam">
+      <div class="badge" id="s1-badge"><i></i>AIPO · AUTONOMOUS PROJECT OWNER</div>
+      <div class="logo-wrap">
+        <div class="hero-ghost">OWNER</div>
+        <div class="hero-word" id="s1-word">
+          <span>E</span><span>D</span><span>W</span><span>A</span><span>R</span><span>D</span>
+        </div>
+      </div>
+      <div class="hero-sub" id="s1-sub">会自己上班的 <em>AI 项目 Owner</em></div>
+      <div class="hero-line" id="s1-line">别的 Agent 帮你干活，Edward 替你 <span class="hl">扛结果</span>。</div>
+      <div class="chips" id="s1-chips">
+        <span>目标</span><span>计划</span><span>团队</span><span>KPI</span><span>看板</span><span>战报</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= SCENE 2 : CLOCK ================= -->
+  <section class="scene s2" id="s2">
+    <div class="cam two-col">
+      <div class="clock-side" id="s2-clockside">
+        <div class="clock">
+          <div class="orbit" id="s2-orbit"></div>
+          <svg class="clock-ticks" viewBox="0 0 400 400" id="s2-ticks"></svg>
+          <div class="clock-face">
+            <div class="hand hour" id="s2-hour"></div>
+            <div class="hand minute" id="s2-min"></div>
+            <div class="hand second" id="s2-sec"></div>
+            <div class="clock-center"></div>
+          </div>
+          <div class="clock-badge">SHIFT 01 · 09:00</div>
+        </div>
+        <div class="clock-caption">到 点 自 己 上 班</div>
+      </div>
+      <div class="shift-side">
+        <div class="eyebrow" id="s2-eyebrow">SELF-DRIVEN SCHEDULE</div>
+        <h2 id="s2-title">自带闹钟的<br><em>项目负责人</em></h2>
+        <p class="lead" id="s2-lead">不用你催，它自己看表，到点开工。</p>
+        <div class="flow" id="s2-flow">
+          <div class="flow-item"><span class="n">1</span><div><b>读目标</b><small>先啃你的立项文件</small></div></div>
+          <div class="flow-item"><span class="n">2</span><div><b>推计划</b><small>拆里程碑、定工作流</small></div></div>
+          <div class="flow-item"><span class="n">3</span><div><b>拉团队</b><small>team.yaml 派活给 subagent</small></div></div>
+          <div class="flow-item"><span class="n">4</span><div><b>盯 KPI</b><small>采集脚本刷出真实数字</small></div></div>
+          <div class="flow-item"><span class="n">5</span><div><b>写战报</b><small>列阻塞、等你拍板</small></div></div>
+          <div class="flow-item"><span class="n">6</span><div><b>定闹钟</b><small>约好下一次上班</small></div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= SCENE 3 : COMPARE ================= -->
+  <section class="scene s3" id="s3">
+    <div class="cam">
+      <div class="eyebrow" id="s3-eyebrow">PROCESS vs OUTCOME</div>
+      <h2 id="s3-title" style="margin-top:20px">它和普通 Agent <em>差在哪</em></h2>
+      <div class="compare">
+        <div class="cmp-card normal" id="s3-left">
+          <div class="tag">普通 AGENT</div>
+          <div class="big">对 <span>过程</span> 负责</div>
+          <p>你问一句，它答一句。<br>活干完了没有，它不一定知道。</p>
+          <div class="meter"><i id="s3-bar1"></i></div>
+        </div>
+        <div class="vs"><span id="s3-vs">VS</span></div>
+        <div class="cmp-card edward" id="s3-right">
+          <div class="tag">EDWARD · PROJECT OWNER</div>
+          <div class="big">对 <span>结果</span> 负责</div>
+          <p>盯着自己的 KPI，没做完就不敢说做完了。</p>
+          <ul class="checks" id="s3-checks">
+            <li>自己判断</li><li>自己决策</li><li>自己扛指标</li>
+          </ul>
+          <div class="meter"><i id="s3-bar2"></i></div>
+        </div>
+      </div>
+      <div class="foot" id="s3-foot">它不是工具人，是 <b>project owner</b>。抓大放小，大事才找你拍板。</div>
+    </div>
+  </section>
+
+  <!-- ================= SCENE 4 : DOMAINS ================= -->
+  <section class="scene s4" id="s4">
+    <div class="cam">
+      <div class="eyebrow" id="s4-eyebrow">THREE DOMAINS</div>
+      <h2 id="s4-title" style="margin-top:20px">脑子分成三块地，<em>边界清清楚楚</em></h2>
+      <div class="domains">
+        <div class="domain" id="s4-d1">
+          <div class="dnum">01 / LAW</div>
+          <div class="dpath">codex/</div>
+          <h3>法典域</h3>
+          <p>你定的规则和红线。<br>它只读、只遵守，不许自己改。</p>
+          <div class="dtag">READ ONLY</div>
+        </div>
+        <div class="domain exec" id="s4-d2">
+          <div class="dnum">02 / WORKBENCH</div>
+          <div class="dpath">execution/</div>
+          <h3>执行域</h3>
+          <p>目标、计划、待办、团队、<br>看板、班次报告全在这。</p>
+          <div class="dtag">IT'S WORKSPACE</div>
+        </div>
+        <div class="domain" id="s4-d3">
+          <div class="dnum">03 / MEMORY</div>
+          <div class="dpath">knowledge/</div>
+          <h3>知识域</h3>
+          <p>项目知识库，越用越厚。<br>经验沉淀下来不掉线。</p>
+          <div class="dtag">GROWS EVERY SHIFT</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= SCENE 5 : OPERATIONS ================= -->
+  <section class="scene s5" id="s5">
+    <div class="cam">
+      <div class="eyebrow" id="s5-eyebrow">ONE SHIFT AT A GLANCE</div>
+      <h2 id="s5-title" style="margin-top:20px">每个班次，它都在<em>忙这些</em></h2>
+      <div class="ops" style="margin-top:44px">
+        <div class="ops-ring" id="s5-ring">
+          <div class="ring2"></div>
+          <div class="ring3"></div>
+          <div class="lab">SHIFT</div>
+          <div class="big">班次</div>
+          <div class="sub">自动上下班 · 不用催</div>
+          <div class="dot" style="top:18px;left:50%;transform:translateX(-50%)"></div>
+          <div class="dot" style="bottom:34px;right:44px;background:var(--violet);box-shadow:0 0 16px var(--violet)"></div>
+        </div>
+        <div class="ops-list">
+          <div class="op" id="s5-o1"><span class="oi">01</span><b>组队</b><span class="hl">按 <code>team.yaml</code> 拆角色、派活给 subagent，而不是一个人闷头包圆。</span></div>
+          <div class="op" id="s5-o2"><span class="oi">02</span><b>盯盘</b><span class="hl">把每个 KPI 变成固定采集脚本，随时刷出真实数字，杜绝拍脑袋。</span></div>
+          <div class="op" id="s5-o3"><span class="oi">03</span><b>记账</b><span class="hl">跨班次待办清清楚楚，逾期、今日到期优先办。</span></div>
+          <div class="op" id="s5-o4"><span class="oi">04</span><b>汇报</b><span class="hl">写这一班的战报，列出阻塞和要你拍板的事，再定好下次几点上班。</span></div>
+          <div class="op" id="s5-o5"><span class="oi">05</span><b>建看板</b><span class="hl">给你一个随时能打开的网页：指标、时间线、待办、团队，一屏看全。</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= SCENE 6 : INSTALL ================= -->
+  <section class="scene s6" id="s6">
+    <div class="cam">
+      <div class="eyebrow" id="s6-eyebrow">QUICK START</div>
+      <h2 id="s6-title" style="margin-top:20px">三分钟，<em>装上就能上班</em></h2>
+      <div class="install">
+        <div class="terminal" id="s6-term">
+          <div class="term-bar"><i class="r"></i><i class="y"></i><i class="g"></i><span>edward — zsh — 120×40</span></div>
+          <div class="term-body">
+            <div class="tline" id="t1"><span class="prompt">$ </span><span class="cmd"></span><span class="caret"></span></div>
+            <div class="tline" id="t1b"><span class="cmd"></span><span class="caret"></span></div>
+            <div class="tline" id="t2"><span class="prompt">$ </span><span class="cmd"></span><span class="caret"></span></div>
+            <div class="tline" id="t3"><span class="prompt">$ </span><span class="cmd"></span><span class="caret"></span></div>
+            <div class="tline" id="t4"><span class="ok">◈ </span><span class="cmd"></span><span class="caret"></span></div>
+            <div class="tline" id="t5"><span class="cmt"></span><span class="caret"></span></div>
+          </div>
+        </div>
+        <div class="dash-card" id="s6-dash">
+          <div class="dash-head"><span>EDWARD · DASHBOARD</span><span class="live"><i></i>LIVE</span></div>
+          <div class="dash-kpis">
+            <div class="kpi"><div class="k">KPI</div><div class="v">6<small>/6</small></div></div>
+            <div class="kpi"><div class="k">TODO</div><div class="v">12</div></div>
+            <div class="kpi"><div class="k">TEAM</div><div class="v">4</div></div>
+            <div class="kpi"><div class="k">SHIFT</div><div class="v">07<small>th</small></div></div>
+          </div>
+          <div class="mini-bars" id="s6-bars">
+            <i style="height:38%"></i><i style="height:55%"></i><i style="height:44%"></i><i style="height:70%"></i><i style="height:62%"></i><i style="height:88%"></i><i style="height:74%"></i>
+          </div>
+          <div class="dash-url">→ <b>127.0.0.1:8765</b></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= SCENE 7 : HUMAN ================= -->
+  <section class="scene s7" id="s7">
+    <div class="cam human">
+      <div class="eyebrow" id="s7-eyebrow">HUMAN IN THE LOOP</div>
+      <h2 id="s7-title">人类只需要做一件事</h2>
+      <div class="huge" id="s7-huge">当好领导，<span>别抢活。</span></div>
+      <p class="lead" id="s7-lead">它汇报完，你把意见写进一句话就行。</p>
+      <div class="reply" id="s7-reply">
+        <div class="reply-head"><span>report-reply / run-0042.md</span><span>只读 · 追加</span></div>
+        <div class="reply-body"><span id="s7-typed"></span><span class="caret" id="s7-caret"></span><span class="enter">↵ ENTER</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= SCENE 8 : OUTRO ================= -->
+  <section class="scene s8" id="s8">
+    <div class="cam">
+      <div class="logo-plate" id="s8-plate"><img src="assets/edward.jpg" alt="Edward"></div>
+      <div class="outro-title" id="s8-title">Edward AIPO</div>
+      <div class="outro-line" id="s8-line">你负责定方向，它负责把结果端到你面前。</div>
+      <div class="outro-sub" id="s8-sub">装一个，睡个安稳觉，醒来就有战报。</div>
+      <div class="outro-strip" id="s8-strip"><span>GOAL</span><span>KPI</span><span>TEAM</span><span>SHIFT</span><span>REPORT</span></div>
+    </div>
+  </section>
+
+  <div class="hud">
+    <div><span class="dot"></span>EDWARD — AI PROJECT OWNER</div>
+    <div id="hudTime">AIPO / 00:00</div>
+  </div>
+  <div class="progress" id="progress"></div>
+  <div id="fade"></div>
+</div>
+
+<script>
+(function(){
+  "use strict";
+
+  const $ = (s) => document.querySelector(s);
+  const $$ = (s) => Array.from(document.querySelectorAll(s));
+  const clamp01 = (x) => Math.max(0, Math.min(1, x));
+  const smooth = (x) => { x = clamp01(x); return x*x*(3-2*x); };
+  const easeOutCubic = (x) => 1 - Math.pow(1-clamp01(x), 3);
+  const easeOutExpo = (x) => x >= 1 ? 1 : 1 - Math.pow(2, -10*clamp01(x));
+  const prog = (t, start, dur) => clamp01((t-start)/dur);
+
+  const T = 48.4;
+  const FADE = 0.4;
+
+  const scenes = [
+    { el: $('#s1'), start: 0.0,  dur: 5.6 },
+    { el: $('#s2'), start: 5.2,  dur: 6.4 },
+    { el: $('#s3'), start: 11.2, dur: 6.0 },
+    { el: $('#s4'), start: 16.8, dur: 6.8 },
+    { el: $('#s5'), start: 23.2, dur: 7.0 },
+    { el: $('#s6'), start: 29.8, dur: 7.0 },
+    { el: $('#s7'), start: 36.4, dur: 6.4 },
+    { el: $('#s8'), start: 42.4, dur: 6.0 }
+  ];
+
+  function appear(el, t, start, dur, opt){
+    opt = opt || {};
+    const y = opt.y == null ? 30 : opt.y;
+    const x = opt.x == null ? 0 : opt.x;
+    const s0 = opt.scale == null ? 1 : opt.scale;
+    const blur = opt.blur == null ? 0 : opt.blur;
+    const p = easeOutCubic(prog(t, start, dur));
+    el.style.opacity = p;
+    el.style.transform = 'translate(' + ((1-p)*x) + 'px,' + ((1-p)*y) + 'px) scale(' + (1 + (s0-1)*(1-p)) + ')';
+    el.style.filter = blur ? 'blur(' + ((1-p)*blur) + 'px)' : '';
+    return p;
+  }
+
+  /* ---------- background init ---------- */
+  const particles = [];
+  (function initParticles(){
+    const host = $('#particles');
+    let seed = 20261021;
+    const rnd = () => { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296; };
+    for (let i=0;i<42;i++){
+      const el = document.createElement('div');
+      el.className = 'particle';
+      const size = 1.5 + rnd()*2.6;
+      el.style.width = size + 'px';
+      el.style.height = size + 'px';
+      el.style.left = (rnd()*100) + '%';
+      el.style.top = (rnd()*100) + '%';
+      el.style.opacity = 0.15 + rnd()*0.55;
+      host.appendChild(el);
+      particles.push({ el, x: rnd()*6.28, y: rnd()*6.28, sp: 0.25 + rnd()*0.7, amp: 8 + rnd()*26 });
+    }
+  })();
+
+  /* clock ticks */
+  (function initTicks(){
+    const svg = $('#s2-ticks');
+    let html = '';
+    for (let i=0;i<60;i++){
+      const a = i * 6 * Math.PI / 180;
+      const major = i % 5 === 0;
+      const r1 = major ? 170 : 177;
+      const r2 = 188;
+      const x1 = 200 + Math.sin(a)*r1, y1 = 200 - Math.cos(a)*r1;
+      const x2 = 200 + Math.sin(a)*r2, y2 = 200 - Math.cos(a)*r2;
+      html += '<line x1="'+x1.toFixed(2)+'" y1="'+y1.toFixed(2)+'" x2="'+x2.toFixed(2)+'" y2="'+y2.toFixed(2)+'" stroke="rgba(190,235,255,'+(major?0.8:0.35)+')" stroke-width="'+(major?3:1.6)+'" stroke-linecap="round"/>';
+    }
+    svg.innerHTML = html;
+  })();
+
+  /* ---------- terminal content ---------- */
+  const termLines = [
+    { el: $('#t1'), text: 'python3 dist/edward-installer.pyz --cli \\', start: 0.95, cps: 62, cls: 'cmd' },
+    { el: $('#t1b'), text: '    --target ./my-project --init --yes', start: 1.72, cps: 62, cls: 'cmd' },
+    { el: $('#t2'), text: '.opencode/bin/edward status', start: 2.7, cps: 36, cls: 'cmd' },
+    { el: $('#t3'), text: '.opencode/bin/edward serve --daemon', start: 3.7, cps: 44, cls: 'cmd' },
+    { el: $('#t4'), text: 'dashboard  →  http://127.0.0.1:8765/', start: 4.95, cps: 36, cls: 'cmd' },
+    { el: $('#t5'), text: '# 到点自动上班，睡醒看战报。', start: 6.0, cps: 28, cls: 'cmt' }
+  ];
+  const replyText = '方向保持，继续推进。';
+
+  /* ---------- scene renderers ---------- */
+  const letters = $$('#s1-word span');
+  const chips = $$('#s1-chips span');
+  const s2Flow = $$('#s2-flow .flow-item');
+  const s2FlowLine = $('#s2-flow');
+  const checks = $$('#s3-checks li');
+  const s4cards = [$('#s4-d1'), $('#s4-d2'), $('#s4-d3')];
+  const s5ops = [$('#s5-o1'), $('#s5-o2'), $('#s5-o3'), $('#s5-o4'), $('#s5-o5')];
+
+  function renderS1(lt){
+    appear($('#s1-badge'), lt, 0.15, 0.7, { y: 16 });
+    letters.forEach((el, i) => appear(el, lt, 0.35 + i*0.085, 0.9, { y: 110, blur: 10 }));
+    appear($('#s1-sub'), lt, 1.25, 0.75, { y: 28 });
+    appear($('#s1-line'), lt, 2.05, 0.75, { y: 28 });
+    chips.forEach((el, i) => appear(el, lt, 2.85 + i*0.08, 0.5, { y: 20 }));
+    $('#s1-word').style.backgroundPosition = (30 + 45 * Math.sin(lt * 0.55)) + '% 50%';
+  }
+
+  function renderS2(lt){
+    appear($('#s2-clockside'), lt, 0.2, 1.0, { x: -70, y: 0 });
+    appear($('#s2-eyebrow'), lt, 0.45, 0.7, { y: 20 });
+    appear($('#s2-title'), lt, 0.6, 0.85, { y: 34 });
+    appear($('#s2-lead'), lt, 1.05, 0.7, { y: 22 });
+    s2Flow.forEach((el, i) => appear(el, lt, 1.35 + i*0.17, 0.55, { x: 40, y: 0 }));
+    const grow = smooth(prog(lt, 1.0, 2.6));
+    s2FlowLine.style.setProperty('--grow', grow);
+
+    const hour = 270 + (lt * 0.6);
+    const min = lt * 6;
+    const sec = lt * 330;
+    $('#s2-hour').style.transform = 'translateX(-50%) rotate(' + hour + 'deg)';
+    $('#s2-min').style.transform = 'translateX(-50%) rotate(' + min + 'deg)';
+    $('#s2-sec').style.transform = 'translateX(-50%) rotate(' + sec + 'deg)';
+    $('#s2-orbit').style.transform = 'rotate(' + (lt * 26) + 'deg)';
+  }
+
+  function renderS3(lt){
+    appear($('#s3-eyebrow'), lt, 0.2, 0.6, { y: 16 });
+    appear($('#s3-title'), lt, 0.35, 0.75, { y: 28 });
+    appear($('#s3-left'), lt, 0.9, 0.85, { x: -70, y: 0, scale: 0.98 });
+    appear($('#s3-right'), lt, 1.15, 0.9, { x: 70, y: 0, scale: 0.98 });
+    const vp = easeOutCubic(prog(lt, 1.55, 0.5));
+    $('#s3-vs').style.transform = 'scale(' + (0.6 + 0.4*vp) + ')';
+    $('#s3-vs').style.opacity = vp;
+    $('#s3-bar1').style.width = (Math.round(easeOutCubic(prog(lt, 1.9, 1.0)) * 44)) + '%';
+    $('#s3-bar2').style.width = (Math.round(easeOutCubic(prog(lt, 2.1, 1.1)) * 100)) + '%';
+    checks.forEach((el, i) => appear(el, lt, 2.4 + i*0.14, 0.45, { y: 12 }));
+    appear($('#s3-foot'), lt, 3.0, 0.7, { y: 20 });
+  }
+
+  function renderS4(lt){
+    appear($('#s4-eyebrow'), lt, 0.2, 0.6, { y: 16 });
+    appear($('#s4-title'), lt, 0.35, 0.75, { y: 28 });
+    s4cards.forEach((el, i) => appear(el, lt, 0.95 + i*0.18, 0.85, { y: 80, scale: 0.97 }));
+    $('#s4-d2').style.transform += ' scale(1.035)';
+    const glow = 0.16 + 0.08 * Math.sin(lt * 1.6);
+    $('#s4-d2').style.boxShadow = '0 28px 110px rgba(94,231,255,' + glow + ')';
+  }
+
+  function renderS5(lt){
+    appear($('#s5-eyebrow'), lt, 0.2, 0.6, { y: 16 });
+    appear($('#s5-title'), lt, 0.35, 0.75, { y: 28 });
+    appear($('#s5-ring'), lt, 0.9, 0.9, { scale: 0.9 });
+    $('#s5-ring').style.transform += ' rotate(' + (Math.sin(lt * 0.35) * 4) + 'deg)';
+    s5ops.forEach((el, i) => appear(el, lt, 1.2 + i*0.24, 0.6, { x: 60, y: 0 }));
+  }
+
+  function renderS6(lt){
+    appear($('#s6-eyebrow'), lt, 0.2, 0.6, { y: 16 });
+    appear($('#s6-title'), lt, 0.35, 0.75, { y: 28 });
+    appear($('#s6-term'), lt, 0.8, 0.8, { y: 50, scale: 0.98 });
+    appear($('#s6-dash'), lt, 1.3, 0.8, { x: 40, y: 0, scale: 0.97 });
+
+    let active = -1;
+    termLines.forEach((ln, i) => { if (lt >= ln.start) active = i; });
+    termLines.forEach((ln, i) => {
+      const show = lt >= ln.start;
+      ln.el.style.opacity = show ? 1 : 0;
+      const n = show ? Math.floor(clamp01((lt - ln.start) / (ln.text.length / ln.cps)) * ln.text.length) : 0;
+      const span = ln.el.querySelector('.' + ln.cls);
+      if (span) span.textContent = ln.text.slice(0, n);
+      const caret = ln.el.querySelector('.caret');
+      if (caret){
+        const typing = show && n < ln.text.length;
+        const blink = Math.floor(lt * 2.6) % 2 === 0;
+        caret.style.opacity = (i === active && (typing || blink)) ? 1 : 0;
+      }
+    });
+
+    const bars = $$('#s6-bars i');
+    bars.forEach((b, i) => {
+      const p = easeOutCubic(prog(lt, 1.6 + i*0.1, 0.7));
+      const base = parseInt(b.getAttribute('data-h') || b.style.height, 10) || 50;
+      b.setAttribute('data-h', base);
+      b.style.height = (base * p) + '%';
+    });
+  }
+
+  function renderS7(lt){
+    appear($('#s7-eyebrow'), lt, 0.2, 0.6, { y: 16 });
+    appear($('#s7-title'), lt, 0.4, 0.7, { y: 26 });
+    appear($('#s7-huge'), lt, 0.65, 0.85, { y: 40, blur: 6 });
+    appear($('#s7-lead'), lt, 1.35, 0.7, { y: 22 });
+    appear($('#s7-reply'), lt, 1.85, 0.8, { y: 40, scale: 0.98 });
+    const n = Math.floor(clamp01((lt - 2.75) / 1.5) * replyText.length);
+    $('#s7-typed').textContent = replyText.slice(0, n);
+    const typing = lt >= 2.75 && n < replyText.length;
+    $('#s7-caret').style.opacity = (typing || Math.floor(lt * 2.6) % 2 === 0) ? 1 : 0;
+  }
+
+  function renderS8(lt){
+    appear($('#s8-plate'), lt, 0.2, 1.0, { scale: 0.94 });
+    appear($('#s8-title'), lt, 1.0, 0.8, { y: 30 });
+    appear($('#s8-line'), lt, 1.35, 0.8, { y: 24 });
+    appear($('#s8-sub'), lt, 1.7, 0.7, { y: 20 });
+    appear($('#s8-strip'), lt, 2.15, 0.6, { y: 18 });
+    const float = Math.sin(lt * 0.9) * 7;
+    $('#s8-plate').style.transform += ' translateY(' + float + 'px)';
+    $('#s8-plate').style.boxShadow = '0 40px 140px rgba(94,231,255,' + (0.16 + 0.06*Math.sin(lt*1.4)) + '), 0 0 90px rgba(138,107,255,.14)';
+  }
+
+  const renderers = [renderS1, renderS2, renderS3, renderS4, renderS5, renderS6, renderS7, renderS8];
+
+  window.renderAt = function(t){
+    t = Math.max(0, Math.min(T, t));
+
+    /* background motion */
+    $('#bgGrid').style.transform = 'translate(' + (t*5 % 84) + 'px,' + (-t*3 % 84) + 'px)';
+    $('#blob1').style.transform = 'translate(' + (Math.sin(t*0.24)*90) + 'px,' + (Math.cos(t*0.19)*70) + 'px)';
+    $('#blob2').style.transform = 'translate(' + (Math.cos(t*0.2)*-110) + 'px,' + (Math.sin(t*0.23)*-80) + 'px)';
+    $('#blob3').style.transform = 'translate(' + (Math.sin(t*0.3)*70) + 'px,' + (Math.cos(t*0.27)*60) + 'px)';
+    particles.forEach((p) => {
+      p.el.style.transform = 'translate(' + (Math.sin(t*p.sp + p.x) * p.amp) + 'px,' + (Math.cos(t*p.sp*0.8 + p.y) * p.amp) + 'px)';
+    });
+
+    /* scenes */
+    scenes.forEach((s, i) => {
+      const aIn = smooth((t - s.start) / FADE);
+      const aOut = smooth(((s.start + s.dur) - t) / FADE);
+      const alpha = Math.min(aIn, aOut);
+      s.el.style.opacity = alpha;
+      s.el.style.visibility = alpha > 0.002 ? 'visible' : 'hidden';
+      if (alpha > 0.002){
+        const lt = t - s.start;
+        const cam = s.el.querySelector('.cam');
+        if (cam && i !== 0){
+          cam.style.transform = 'scale(' + (1 + 0.014 * (1 - clamp01(lt / s.dur))) + ')';
+        }
+        renderers[i](lt);
+      }
+    });
+
+    /* HUD */
+    const sec = Math.floor(t);
+    const mm = String(Math.floor(sec/60)).padStart(2,'0');
+    const ss = String(sec%60).padStart(2,'0');
+    $('#hudTime').textContent = 'AIPO / ' + mm + ':' + ss;
+    $('#progress').style.width = (clamp01(t / T) * 100) + '%';
+
+    /* fade in / out */
+    const fadeIn = clamp01((0.8 - t) / 0.8);
+    const fadeOut = clamp01((t - (T - 0.75)) / 0.75);
+    $('#fade').style.opacity = Math.max(fadeIn, fadeOut);
+  };
+
+  window.renderAt(0);
+  window.__duration = T;
+  window.__ready = true;
+})();
+</script>
+</body>
+</html>

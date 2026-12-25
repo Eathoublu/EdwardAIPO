@@ -1,0 +1,23 @@
+node_modules
+package.json
+package-lock.json
+bun.lock
+.gitignore
+__pycache__/
+*.pyc
+.DS_Store
+
+# demo 视频生成中间产物
+/demo-vid/frames/
+/demo-vid/preview/
+/demo-vid/.chrome-profile/
+
+# Build outputs
+/dist/
+/build/
+*.pyz
+/.idea/inspectionProfiles/profiles_settings.xml
+/.idea/EdwardAIPO.iml
+/.idea/misc.xml
+/.idea/modules.xml
+/.idea/vcs.xml
