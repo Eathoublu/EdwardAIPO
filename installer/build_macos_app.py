@@ -102,6 +102,9 @@ def prepare_payload(native_bin: Path) -> Path:
     shutil.copy2(RESOURCE_ROOT / "ui.json", target_opencode / "ui.json")
     shutil.copytree(RESOURCE_ROOT / "agents", target_opencode / "agents", ignore=PAYLOAD_IGNORE)
     shutil.copytree(RESOURCE_ROOT / "templates", target_opencode / "templates", ignore=PAYLOAD_IGNORE)
+    tools_dir = RESOURCE_ROOT / "tools"
+    if tools_dir.is_dir():
+        shutil.copytree(tools_dir, target_opencode / "tools", ignore=PAYLOAD_IGNORE)
     skills_dir = RESOURCE_ROOT / "skills"
     if skills_dir.is_dir():
         shutil.copytree(skills_dir, target_opencode / "skills", ignore=PAYLOAD_IGNORE)

@@ -47,22 +47,21 @@ VERSION = "__VERSION__"
 
 
 def copy_payload(payload: Path, target: Path, force: bool) -> None:
-    opencode_target = target / ".opencode"
-    agent_file = opencode_target / "agents" / "edward.md"
-    if agent_file.exists() and not force:
-        raise SystemExit(
-            f"{agent_file} 已存在。使用 --force 覆盖资源（不会删除 edward/ 工件）。"
-        )
-
+    created = 0
+    updated = 0
     for source in sorted(payload.rglob("*")):
         if not source.is_file():
             continue
         relative = source.relative_to(payload)
         destination = target / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if destination.exists() and not force:
-            continue
+        existed = destination.exists()
         shutil.copy2(source, destination)
+        if existed:
+            updated += 1
+        else:
+            created += 1
+    print(f"资源安装完成：新增 {created} 个，覆盖 {updated} 个（不会删除 edward/ 工件）")
 
 
 def make_executable(target: Path) -> None:
@@ -75,10 +74,23 @@ def make_executable(target: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(prog="edward-installer")
     parser.add_argument("--version", action="version", version="Edward Installer " + VERSION)
+    parser.add_argument("--cli", action="store_true", help="兼容保留（本安装包即命令行）")
+    parser.add_argument("--yes", action="store_true", help="兼容保留（无需交互确认）")
     parser.add_argument("--target", default=".", help="目标项目目录，默认当前目录")
-    parser.add_argument("--force", action="store_true", help="覆盖已安装的资源")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="兼容保留：现在升级默认覆盖资源文件（不会删除 edward/ 工件）",
+    )
     parser.add_argument("--init", action="store_true", help="安装后立即创建 edward/ 工件目录")
+    parser.add_argument(
+        "--browser-deps",
+        action="store_true",
+        help="安装后自动安装浏览器自动化依赖（Playwright + chromium）",
+    )
     args = parser.parse_args()
+    if args.browser_deps:
+        args.init = True
 
     target = Path(args.target).expanduser().resolve()
     if not target.exists():
@@ -99,7 +111,10 @@ def main() -> int:
 
     edward_bin = target / ".opencode" / "bin" / "edward"
     if args.init:
-        subprocess.run([str(edward_bin), "init"], cwd=target, check=True)
+        init_args = [str(edward_bin), "init"]
+        if args.browser_deps:
+            init_args.append("--install-browser-deps")
+        subprocess.run(init_args, cwd=target, check=True)
     else:
         print("下一步: .opencode/bin/edward init")
     print("启动: .opencode/bin/edward serve --daemon")
@@ -125,6 +140,9 @@ def build() -> Path:
             (RESOURCE_ROOT / "templates", payload / ".opencode" / "templates"),
             (RESOURCE_ROOT / "scripts" / "edward.py", payload / ".opencode" / "scripts" / "edward.py"),
         ]
+        tools_dir = RESOURCE_ROOT / "tools"
+        if tools_dir.is_dir():
+            resources.append((tools_dir, payload / ".opencode" / "tools"))
         skills_dir = RESOURCE_ROOT / "skills"
         if skills_dir.is_dir():
             resources.append((skills_dir, payload / ".opencode" / "skills"))

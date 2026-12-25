@@ -24,10 +24,12 @@ Edward 的脑子分成三块地，边界清清楚楚：
 每个班次它还会：
 
 - **组队**：按 `team.yaml` 拆角色、派活儿给 subagent，而不是一个人闷头包圆。
-- **盯盘**：把每个 KPI 变成固定采集脚本，随时刷出真实数字，杜绝拍脑袋。
-- **记账**：跨班次待办清清楚楚，逾期、今日到期优先办。
-- **汇报**：写这一班的战报，列出阻塞和要你拍板的事，再定好下次几点上班。
+- **盯盘**：把每个 KPI 变成固定采集脚本，守护进程**自动定时刷新**，数据不等你打开页面才更新。
+- **体检**：上工先查守护进程是否还活着，挂了先拉起来，确保下一班还会被叫醒。
+- **记账**：跨班次待办清清楚楚，逾期、今日到期优先办；计划不允许逾期，下一次唤醒会被夹到最早截止之前。
+- **汇报**：写这一班的战报，列出阻塞和要你拍板的事，再**强制声明**下次几点上班。
 - **建看板**：给你一个随时能打开的网页，指标、时间线、待办、团队一屏看全。
+- **自动化**：遇到需要登录的 IT 平台，让人扫码登录一次存 cookie，之后用 Playwright/WebDriver 脚本自己操作；重复流程固化成 AI 不再参与的 recipe。
 
 ## 三分钟装上
 
@@ -38,8 +40,11 @@ Edward 的脑子分成三块地，边界清清楚楚：
 **命令行**：
 
 ```bash
-python3 dist/edward-installer.pyz --cli --target /path/to/你的项目 --init --yes
+python3 dist/edward-installer.pyz --cli --target /path/to/你的项目 --init --browser-deps --yes
 ```
+
+> 升级老项目：直接重跑安装即可，资源会覆盖更新（不会删除项目的 `edward/` 工件）；不会因为已安装而中止。
+> 第一步 `init` 会检测浏览器自动化依赖，缺了会询问是否自动安装 Playwright + chromium。
 
 装完它就会自己跑起来：
 
@@ -50,7 +55,42 @@ python3 dist/edward-installer.pyz --cli --target /path/to/你的项目 --init --
 
 看板打开就是：http://127.0.0.1:8765/
 
-常用小扳手：`init` `serve` `ui` `schedule` `status` `collect` `dashboard` `todo` `team` `run-now` `pause` `resume` `stop`——记不住也没事，它自己会用。
+常用小扳手：`init` `serve` `ui` `schedule` `status` `collect` `refresh` `browser` `dashboard` `todo` `team` `work-mode` `presence` `run-now` `pause` `resume` `stop`——记不住也没事，它自己会用。
+
+### 上班模式（可选）
+
+- `auto`（**默认，必须**）：自动定时，到点必触发；`report-reply` 与手动 `run-now` 同样生效。
+- `attended`（人工指定）：**不强制定时触发，只有人在的时候才触发**。定时到点但判定为无人在场时挂起等待，等有人在场再上班；`report-reply` 与 `run-now` 视为人在场，仍立即触发。
+- 人在场信号：打开 UI 页面且标签页可见时自动心跳（关闭/切走即失效），或手动执行 `edward presence`；`EDWARD_HUMAN_PRESENT=1` 可强制视为在场。判定窗口 `presence_ttl_seconds` 默认 300s。
+
+```bash
+.opencode/bin/edward work-mode                # 查看当前模式与在场状态
+.opencode/bin/edward work-mode attended --presence-ttl 5m   # 人工切换：有人在场才触发
+.opencode/bin/edward work-mode auto           # 恢复默认自动定时
+```
+
+### 数据自动刷新
+
+守护进程 `edward serve` 内置自动刷新线程，按 `collect_interval_minutes`（默认 30 分钟）定时采集，**不需要人打开页面点刷新**。也可以单独挂一个刷新进程：
+
+```bash
+.opencode/bin/edward refresh            # 前台常驻，可 nohup / launchd 托管
+.opencode/bin/edward refresh --once     # 刷新一次，适合 cron
+```
+
+两个都跑也不冲突，刷新有节流。看 `edward status` 的 `auto refresh` 与 `heartbeat` 字段。
+
+### 内置 IT 平台自动化
+
+范式固定，不用教：**扫码登录一次 → 存 cookie → 拿着 cookie 跑脚本**。
+
+```bash
+.opencode/bin/edward browser install                                   # 装 chromium 内核
+.opencode/bin/edward browser login --platform jira --url https://jira.example.com/login
+.opencode/bin/edward browser do --platform jira --script edward/execution/automation/tickets.json
+```
+
+登录态存在 `.opencode/state/platforms/`（敏感，不提交）。把重复流程写成 `edward/execution/automation/` 里的 recipe 后，交给守护进程、定时刷新或指标采集器跑，**AI 不再参与**，既稳定又省 token。
 
 ## 如何启用：把立项文件丢给它
 

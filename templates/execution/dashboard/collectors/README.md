@@ -42,6 +42,22 @@ cat edward/execution/dashboard/data/latest.json
 curl / CLI / 脚本命令。它会把 JSON、裸数字或文本中的第一个数字统一成
 `{"value": ...}`。
 
+### 用浏览器 recipe 当采集器（免 AI、带登录态）
+
+如果数字藏在一个需要登录的 IT 平台里，不要每班手写爬虫，用
+`edward browser` 的 recipe：
+
+```bash
+# 先扫码登录一次，存 cookie
+edward browser login --platform platform_id --url https://platform/login
+# recipe 里 extract_number 出变量 mrr，命令直接把 mrr 当 value 输出
+edward browser do --platform platform_id \
+  --script edward/execution/automation/mrr.json --value-var mrr --metric-id mrr
+```
+
+把上面这条 `browser do` 命令放进 `command_metric.py` 的 `METRIC_COMMAND`，
+就是一个带登录态、可自动刷新的固定采集器，全程不需要 AI 参与。
+
 ## 规则
 
 - 禁止每个班次临时手写爬虫；必须固化到本目录。

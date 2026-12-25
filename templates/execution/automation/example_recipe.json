@@ -1,0 +1,14 @@
+{
+  "platform": "example",
+  "engine": "playwright",
+  "headless": true,
+  "timeout_seconds": 60,
+  "vars": {
+    "base_url": "https://example.com"
+  },
+  "steps": [
+    {"action": "goto", "url": "{{base_url}}"},
+    {"action": "wait_for", "selector": "body"},
+    {"action": "extract_number", "selector": "body", "save_as": "first_number"}
+  ]
+}

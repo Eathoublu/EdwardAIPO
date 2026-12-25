@@ -118,6 +118,7 @@ def install(
     force: bool = False,
     do_init: bool = True,
     do_serve: bool = False,
+    do_browser_deps: bool = False,
 ) -> str:
     target = target.expanduser().resolve()
     if not target.exists():
@@ -127,28 +128,32 @@ def install(
     if not source.exists():
         raise FileNotFoundError(f"安装包缺少 payload: {source}")
 
-    agent_file = target / ".opencode" / "agents" / "edward.md"
-    if agent_file.exists() and not force:
-        raise FileExistsError(f"{agent_file} 已存在")
-
+    created = 0
+    updated = 0
     for root, _dirs, files in os.walk(source, followlinks=True):
         for name in files:
             source_file = Path(root) / name
             relative = source_file.relative_to(source)
             destination = target / ".opencode" / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if destination.exists() and not force:
-                continue
+            existed = destination.exists()
             shutil.copy2(source_file, destination)
+            if existed:
+                updated += 1
+            else:
+                created += 1
 
     for relative in (".opencode/bin/edward", ".opencode/scripts/edward.py"):
         path = target / relative
         if path.exists():
             path.chmod(0o755)
 
-    output = [f"已安装到: {target / '.opencode'}"]
+    output = [f"已安装到: {target / '.opencode'}（新增 {created} 个，覆盖 {updated} 个）"]
     if do_init:
-        output.append(run_edward(target, "init"))
+        init_args = ["init"]
+        if do_browser_deps:
+            init_args.append("--install-browser-deps")
+        output.append(run_edward(target, *init_args))
     if do_serve:
         output.append(run_edward(target, "serve", "--daemon"))
     output.append(f"状态: {target / '.opencode/bin/edward'} status")
@@ -157,12 +162,22 @@ def install(
 
 def cli_main(args: argparse.Namespace) -> int:
     target = Path(args.target or ".").expanduser().resolve()
+    if args.browser_deps:
+        args.init = True
     if not args.yes:
         print(f"即将安装到: {target}")
         print("确认请加 --yes")
         return 2
     try:
-        print(install(target, force=args.force, do_init=args.init, do_serve=args.serve))
+        print(
+            install(
+                target,
+                force=args.force,
+                do_init=args.init,
+                do_serve=args.serve,
+                do_browser_deps=args.browser_deps,
+            )
+        )
         return 0
     except Exception as exc:  # noqa: BLE001
         print(f"安装失败: {exc}", file=sys.stderr)
@@ -175,12 +190,13 @@ def gui_main() -> int:
 
     root = tk.Tk()
     root.title("Edward Installer")
-    root.geometry("720x390")
-    root.minsize(620, 360)
+    root.geometry("720x420")
+    root.minsize(620, 400)
 
     target_var = tk.StringVar(value=str(default_target()))
     init_var = tk.BooleanVar(value=True)
     serve_var = tk.BooleanVar(value=False)
+    browser_var = tk.BooleanVar(value=True)
     status_var = tk.StringVar(value="选择一个项目目录，安装 .opencode 资源。")
 
     style = ttk.Style(root)
@@ -213,6 +229,11 @@ def gui_main() -> int:
     ttk.Button(target_row, text="选择…", command=choose_folder).pack(side="left", padx=(8, 0))
 
     ttk.Checkbutton(frame, text="安装后创建 edward/ 工作区（init）", variable=init_var).pack(anchor="w")
+    ttk.Checkbutton(
+        frame,
+        text="安装浏览器自动化依赖（Playwright + chromium，扫码登录 IT 平台用）",
+        variable=browser_var,
+    ).pack(anchor="w")
     ttk.Checkbutton(frame, text="安装后启动后台调度服务（serve --daemon）", variable=serve_var).pack(anchor="w", pady=(4, 12))
 
     status_label = ttk.Label(frame, textvariable=status_var, foreground="#475569", wraplength=650)
@@ -235,6 +256,7 @@ def gui_main() -> int:
                 force=force,
                 do_init=init_var.get(),
                 do_serve=serve_var.get(),
+                do_browser_deps=browser_var.get() and init_var.get(),
             )
             status_var.set("安装完成。")
             messagebox.showinfo(
@@ -246,14 +268,6 @@ def gui_main() -> int:
                 + f"{target}/.opencode/bin/edward collect\n"
                 + "UI: http://127.0.0.1:8765/",
             )
-        except FileExistsError:
-            if messagebox.askyesno(
-                "已安装",
-                "目标项目已有 Edward 资源。要覆盖资源吗？\n（不会删除 edward/ 工件）",
-            ):
-                do_install(force=True)
-            else:
-                status_var.set("已取消。")
         except Exception as exc:  # noqa: BLE001
             status_var.set("安装失败。")
             messagebox.showerror("安装失败", str(exc))
@@ -280,6 +294,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--force", action="store_true", help="覆盖已安装资源")
     parser.add_argument("--init", action="store_true", help="安装后创建 edward/ 工作区")
     parser.add_argument("--serve", action="store_true", help="安装后启动后台服务")
+    parser.add_argument(
+        "--browser-deps", dest="browser_deps", action="store_true",
+        help="安装后自动安装浏览器自动化依赖（Playwright + chromium）",
+    )
     parser.add_argument("--cli", action="store_true", help="无 GUI 模式")
     parser.add_argument("--yes", action="store_true", help="CLI 模式确认安装")
     parser.add_argument("--version", action="version", version=f"Edward Installer {VERSION}")

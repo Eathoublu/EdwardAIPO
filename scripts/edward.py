@@ -3,14 +3,21 @@
 
 The service is intentionally dependency-free (Python standard library only):
   * init      create edward/ execution / codex / knowledge from templates
-  * serve     wake Edward on schedule, or when a human writes report-reply
-  * schedule  let Edward declare the next wake-up time
-  * status    inspect scheduler + daemon + pending replies
+  * serve     wake Edward on schedule, or when a human writes report-reply;
+              also runs the dashboard auto-refresh loop and heartbeat
+  * schedule  let Edward declare the next wake-up time (mandatory contract)
+  * status    inspect scheduler + daemon + heartbeat + pending replies
   * collect   run fixed metric collectors and refresh dashboard
+  * refresh   standalone timer that refreshes dashboard data (or --once for cron)
   * dashboard render dashboard from the latest metric snapshot
-  * todo      manage cross-shift todos (add/list/update/start/done/delete)
+  * todo      manage cross-shift todos (overdue plans are guarded by the scheduler)
   * team      review, approve and sync the subagent team protocol
-  * run-now   trigger a shift immediately
+  * browser   Playwright/WebDriver IT-platform automation: QR login -> save cookies
+              -> run fixed recipes with no AI in the loop
+  * work-mode select on-duty mode: auto (default, scheduled wake is mandatory) or
+              attended (never force-trigger; only wake while a human is present)
+  * presence  record a human-presence heartbeat (UI also does this automatically)
+  * run-now   trigger a shift immediately (auto-heals the daemon afterwards)
   * pause / resume / stop
 """
 
@@ -117,10 +124,12 @@ METRICS_FILE = DASHBOARD_DIR / "metrics.json"
 DASHBOARD_DATA_DIR = DASHBOARD_DIR / "data"
 DASHBOARD_HISTORY_DIR = DASHBOARD_DATA_DIR / "history"
 DASHBOARD_LATEST_FILE = DASHBOARD_DATA_DIR / "latest.json"
+AUTOMATION_DIR = EXECUTION_DIR / "automation"
 CODEX_DIR = EDWARD_ROOT / "codex"
 KNOWLEDGE_DIR = EDWARD_ROOT / "knowledge"
 
 TEMPLATES_DIR = OPENCODE_DIR / "templates"
+TOOLS_DIR = OPENCODE_DIR / "tools"
 STATE_DIR = OPENCODE_DIR / "state"
 SCHEDULER_FILE = STATE_DIR / "scheduler.json"
 DAEMON_FILE = STATE_DIR / "daemon.json"
@@ -133,12 +142,32 @@ RUN_LOCK_FILE = LOCK_DIR / "run.lock"
 DAEMON_LOCK_FILE = LOCK_DIR / "daemon.lock"
 TODO_LOCK_FILE = LOCK_DIR / "todos.lock"
 TEAM_LOCK_FILE = LOCK_DIR / "team.lock"
+COLLECT_LOCK_FILE = LOCK_DIR / "collect.lock"
 EVENT_LOG = LOG_DIR / "edward.log"
 DOC_EDITS_FILE = STATE_DIR / "doc-edits.json"
 TEAM_SYNC_FILE = STATE_DIR / "team-sync.json"
+PLATFORM_STATE_DIR = STATE_DIR / "platforms"
+PRESENCE_FILE = STATE_DIR / "presence.json"
 
+WORK_MODES = ("auto", "attended")
+WORK_MODE_LABELS = {
+    "auto": "自动定时（默认必触发）",
+    "attended": "有人在场才触发",
+}
+DEFAULT_WORK_MODE = "auto"
+DEFAULT_PRESENCE_TTL_SECONDS = 300
+PRESENCE_POLL_SECONDS = 20
 DEFAULT_INTERVAL_MINUTES = 360
 FAILURE_BACKOFF_MINUTES = 10
+DEFAULT_COLLECT_INTERVAL_MINUTES = 30
+COLLECT_TICK_SECONDS = 30
+COLLECT_MIN_INTERVAL_SECONDS = 30
+SCHEDULE_MISSING_MINUTES = 15
+TODO_GUARD_BUFFER_MINUTES = 5
+TODO_OVERDUE_WAKE_MINUTES = 5
+TODO_OVERDUE_WAKE_MAX_MINUTES = 60
+DAEMON_HEARTBEAT_SECONDS = 30
+HEARTBEAT_STALE_SECONDS = 120
 REPLY_DEBOUNCE_SECONDS = 5
 LOOP_TICK_SECONDS = 1
 UI_DEFAULT_HOST = "127.0.0.1"
@@ -213,6 +242,8 @@ ARTIFACT_MAP = {
     "execution/dashboard/collectors/web_metric.py": DASHBOARD_DIR / "collectors" / "web_metric.py",
     "execution/dashboard/collectors/command_metric.py": DASHBOARD_DIR / "collectors" / "command_metric.py",
     "execution/dashboard/collectors/README.md": DASHBOARD_DIR / "collectors" / "README.md",
+    "execution/automation/README.md": AUTOMATION_DIR / "README.md",
+    "execution/automation/example_recipe.json": AUTOMATION_DIR / "example_recipe.json",
     "codex/index.md": CODEX_DIR / "index.md",
     "codex/constraints.md": CODEX_DIR / "constraints.md",
     "knowledge/index.md": KNOWLEDGE_DIR / "index.md",
@@ -458,8 +489,16 @@ def default_scheduler() -> dict[str, Any]:
         "default_interval_minutes": DEFAULT_INTERVAL_MINUTES,
         "wake_on_reply": True,
         "paused": False,
+        "work_mode": DEFAULT_WORK_MODE,
+        "presence_ttl_seconds": DEFAULT_PRESENCE_TTL_SECONDS,
+        "auto_collect": True,
+        "collect_interval_minutes": DEFAULT_COLLECT_INTERVAL_MINUTES,
+        "last_collect_at": None,
+        "last_collect_health": None,
+        "collect_revision": 0,
         "schedule_source": "default",
         "schedule_revision": 0,
+        "schedule_missing_streak": 0,
         "initialized_at": iso(now()),
         "updated_at": iso(now()),
         "last_run_id": None,
@@ -513,6 +552,167 @@ def pid_alive(pid: int | None) -> bool:
         return True
     except OSError:
         return False
+
+
+def daemon_snapshot() -> dict[str, Any]:
+    """Inspect the background service without trusting a stale pid file."""
+
+    daemon = load_json(DAEMON_FILE, {})
+    if not isinstance(daemon, dict):
+        daemon = {}
+    pid = daemon.get("pid")
+    running = pid_alive(pid)
+    heartbeat = parse_datetime(daemon.get("heartbeat_at"))
+    age = None
+    if heartbeat is not None:
+        age = int((now() - heartbeat).total_seconds())
+    stale = bool(running and age is not None and age > HEARTBEAT_STALE_SECONDS)
+    return {
+        "pid": pid,
+        "running": running,
+        "stale": stale,
+        "started_at": daemon.get("started_at"),
+        "heartbeat_at": daemon.get("heartbeat_at"),
+        "heartbeat_age_seconds": age,
+        "version": daemon.get("version"),
+        "project_root": daemon.get("project_root"),
+    }
+
+
+def daemon_alive_for_prompt() -> str:
+    snap = daemon_snapshot()
+    if snap["running"] and not snap["stale"]:
+        return f"守护进程健康：pid={snap['pid']}，心跳 {snap['heartbeat_at'] or '未知'}"
+    if snap["running"] and snap["stale"]:
+        return (
+            f"守护进程疑似卡死：pid={snap['pid']}，心跳已 {snap['heartbeat_age_seconds']}s 未更新。"
+        )
+    return "守护进程未运行。"
+
+
+def normalize_work_mode(value: Any) -> str:
+    mode = str(value or "").strip().lower()
+    return mode if mode in WORK_MODES else DEFAULT_WORK_MODE
+
+
+def presence_ttl_seconds(scheduler_data: dict[str, Any] | None = None) -> int:
+    data = scheduler_data if scheduler_data is not None else load_scheduler()
+    try:
+        ttl = int(data.get("presence_ttl_seconds") or DEFAULT_PRESENCE_TTL_SECONDS)
+    except (TypeError, ValueError):
+        ttl = DEFAULT_PRESENCE_TTL_SECONDS
+    return max(10, ttl)
+
+
+def touch_presence(source: str = "ui") -> dict[str, Any]:
+    payload = {
+        "last_seen_at": iso(now()),
+        "source": str(source or "ui"),
+        "updated_at": iso(now()),
+    }
+    try:
+        write_json_atomic(PRESENCE_FILE, payload)
+    except OSError as exc:
+        log_event("presence_write_error", error=str(exc), source=source)
+    return payload
+
+
+def presence_snapshot(scheduler_data: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Report whether a human is currently present.
+
+    Signals, in priority order:
+      1. EDWARD_HUMAN_PRESENT=1 (explicit override, e.g. an attached terminal)
+      2. A fresh presence heartbeat file written by the UI or `edward presence`
+    """
+
+    data = scheduler_data if scheduler_data is not None else load_scheduler()
+    ttl = presence_ttl_seconds(data)
+    presence = load_json(PRESENCE_FILE, {})
+    if not isinstance(presence, dict):
+        presence = {}
+    last_seen = parse_datetime(presence.get("last_seen_at"))
+    age: int | None = None
+    if last_seen is not None:
+        age = int((now() - last_seen).total_seconds())
+    env_raw = os.environ.get("EDWARD_HUMAN_PRESENT", "").strip().lower()
+    env_present = env_raw in {"1", "true", "yes", "on"}
+    active = bool(age is not None and age <= ttl)
+    return {
+        "present": bool(env_present or active),
+        "active": active,
+        "env_override": env_present,
+        "last_seen_at": presence.get("last_seen_at"),
+        "source": presence.get("source"),
+        "age_seconds": age,
+        "ttl_seconds": ttl,
+    }
+
+
+def human_present(scheduler_data: dict[str, Any] | None = None) -> bool:
+    return bool(presence_snapshot(scheduler_data).get("present"))
+
+
+def earliest_open_todo_due() -> datetime | None:
+    data = load_todos()
+    earliest: datetime | None = None
+    for todo in data.get("todos", []):
+        if not isinstance(todo, dict) or not todo_is_open(todo):
+            continue
+        due = todo_due_datetime(todo)
+        if due is not None and (earliest is None or due < earliest):
+            earliest = due
+    return earliest
+
+
+def maybe_collect_due(scheduler_data: dict[str, Any] | None = None) -> bool:
+    data = scheduler_data or load_scheduler()
+    if not data.get("auto_collect", True):
+        return False
+    try:
+        interval = int(data.get("collect_interval_minutes") or DEFAULT_COLLECT_INTERVAL_MINUTES)
+    except (TypeError, ValueError):
+        interval = DEFAULT_COLLECT_INTERVAL_MINUTES
+    interval = max(COLLECT_MIN_INTERVAL_SECONDS, interval * 60)
+    last = parse_datetime(data.get("last_collect_at"))
+    if last is None:
+        return True
+    return (now() - last).total_seconds() >= interval
+
+
+def run_auto_collect(force: bool = False) -> dict[str, Any] | None:
+    """Refresh dashboard metrics on a timer so humans never trigger it manually."""
+
+    scheduler_data = load_scheduler()
+    if not force and not maybe_collect_due(scheduler_data):
+        return None
+    try:
+        with file_lock(COLLECT_LOCK_FILE, blocking=False):
+            latest = collect_metrics(quiet=True)
+            health = latest.get("health", {}) if isinstance(latest, dict) else {}
+            update_scheduler(
+                lambda data: (
+                    data.__setitem__("last_collect_at", iso(now())),
+                    data.__setitem__("last_collect_health", health),
+                    data.__setitem__("collect_revision", int(data.get("collect_revision", 0)) + 1),
+                )
+            )
+            log_event("auto_collect", **{key: health.get(key, 0) for key in ("ok", "failed", "skipped")})
+            return latest
+    except LockBusy:
+        log_event("auto_collect_skipped", reason="busy")
+        return None
+    except Exception as exc:  # noqa: BLE001 - refresh errors must not kill the scheduler
+        health = {"ok": 0, "failed": 0, "skipped": 0, "error": str(exc)}
+        update_scheduler(
+            lambda data: (
+                data.__setitem__("last_collect_at", iso(now())),
+                data.__setitem__("last_collect_health", health),
+            )
+        )
+        log_event("auto_collect_error", error=str(exc))
+        print(f"[edward] 自动刷新失败: {exc}", file=sys.stderr)
+        return None
+
 
 
 # ---------------------------------------------------------------------------
@@ -1719,6 +1919,7 @@ def ensure_dirs() -> None:
         DASHBOARD_DIR / "collectors",
         DASHBOARD_DATA_DIR,
         DASHBOARD_HISTORY_DIR,
+        AUTOMATION_DIR,
         CODEX_DIR,
         KNOWLEDGE_DIR / "domain",
         KNOWLEDGE_DIR / "references",
@@ -1727,6 +1928,7 @@ def ensure_dirs() -> None:
         LOG_DIR,
         RUN_LOG_DIR,
         LOCK_DIR,
+        PLATFORM_STATE_DIR,
     ):
         path.mkdir(parents=True, exist_ok=True)
 
@@ -2218,9 +2420,49 @@ def build_prompt(
         "4. 核对团队协议：若本次批准或修改了 team.yaml，运行 `edward team approve` / `edward team sync`，"
         "并安排下一班次重新加载团队；未通过启动闸门时不得开展实质工作。\n"
         "5. 用 python3 .opencode/scripts/edward.py schedule --in <时长> 或 --at <时间> 声明下次唤醒；"
+        "这是硬性班次契约，必须显式声明，不得依赖调度器默认值。"
         "若待办最早截止早于默认唤醒，优先按待办截止时间安排。\n"
         "6. 如果目标达成，使用独立 final-report 模板写 reports/final-<EDWARD_RUN_ID>.md，并等待人类在 report-reply 验收。\n"
     )
+
+    daemon_line = daemon_alive_for_prompt()
+    if not daemon_snapshot()["running"]:
+        daemon_line += (
+            " 本班次收工前必须启动守护进程：`edward serve --daemon`，"
+            "否则下一班无人唤醒、数据不会自动刷新。"
+        )
+    elif daemon_snapshot().get("stale"):
+        daemon_line += " 建议重启守护进程：`edward stop && edward serve --daemon`。"
+
+    try:
+        todo_stats = todo_summary(load_todos())
+    except Exception:  # noqa: BLE001 - prompt must still build
+        todo_stats = {}
+
+    guard_lines = ["\n【上工自检 · 强制】"]
+    guard_lines.append(f"- 守护进程：{daemon_line}")
+    guard_lines.append(
+        "- 数据自动刷新：守护进程按 collect_interval_minutes 自动采集，"
+        "上工先看 dashboard/data/latest.json 是否新鲜，失败项必须在本班次修。"
+    )
+    overdue = int(todo_stats.get("overdue", 0) or 0)
+    if overdue:
+        guard_lines.append(
+            f"- 逾期计划：当前有 {overdue} 项已逾期，属于 P0，必须本班次优先处理或重排并更新 due_at，禁止继续放任逾期。"
+        )
+    else:
+        guard_lines.append("- 逾期计划：0 项。继续保持，不允许新增逾期。")
+    streak = int(scheduler_data.get("schedule_missing_streak", 0) or 0)
+    if streak:
+        guard_lines.append(
+            f"- 班次契约：上一班次未指定下次上班时间（连续 {streak} 次违规）。"
+            "本次务必在收工前调用 `edward schedule`，否则会被短间隔强制唤醒。"
+        )
+    guard_lines.append(
+        "- 计划主动执行：收工前确认下一次唤醒不晚于最早未完成待办的 due_at；"
+        "逾期项要么完成、要么改期并说明原因。"
+    )
+    intro += "\n".join(guard_lines) + "\n"
 
     if reason == "interval" and scheduler_data.get("schedule_source") == "default":
         intro += (
@@ -2251,9 +2493,28 @@ def run_agent(
     log_path = RUN_LOG_DIR / f"{run_id}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
+    # 上工第一件事：检测守护进程是否还活着（它负责下一次唤醒和自动刷新）。
+    daemon_state = daemon_snapshot()
+    log_event(
+        "run_daemon_check",
+        run_id=run_id,
+        running=bool(daemon_state.get("running")),
+        stale=bool(daemon_state.get("stale")),
+        pid=daemon_state.get("pid"),
+    )
+    if not daemon_state.get("running"):
+        print(
+            "[edward] 警告：守护进程未运行，本班次收工后不会再被自动唤醒。"
+            "本班次内请运行 `edward serve --daemon`。",
+            file=sys.stderr,
+        )
+
     if not dry_run and os.environ.get("EDWARD_SKIP_COLLECT", "0") != "1":
         try:
-            collect_metrics(quiet=True)
+            with file_lock(COLLECT_LOCK_FILE, blocking=False):
+                collect_metrics(quiet=True)
+        except LockBusy:
+            log_event("collect_before_run_skipped", reason="busy")
         except Exception as exc:  # noqa: BLE001 - stale dashboard must not block the shift
             log_event("collect_before_run_error", error=str(exc))
             print(f"[edward] 看板采集失败，继续上班: {exc}", file=sys.stderr)
@@ -2277,8 +2538,12 @@ def run_agent(
             "EDWARD_PROJECT_ROOT": str(PROJECT_ROOT),
             "EDWARD_SCHEDULER": str(SCHEDULER_FILE),
             "EDWARD_EXECUTION_DIR": str(EXECUTION_DIR),
+            "EDWARD_AUTOMATION_DIR": str(AUTOMATION_DIR),
+            "EDWARD_TOOLS_DIR": str(TOOLS_DIR),
             "EDWARD_TEAM_FILE": str(TEAM_FILE),
             "EDWARD_TEAM_STATUS": team_effective_status(load_team()),
+            "EDWARD_DAEMON_ALIVE": "1" if daemon_state.get("running") else "0",
+            "EDWARD_DAEMON_PID": str(daemon_state.get("pid") or ""),
         }
     )
 
@@ -2413,7 +2678,7 @@ def run_agent(
 
 
 def apply_run_result(result: RunResult, revision_before: int) -> None:
-    """Persist run outcome and apply fallback schedule if Edward did not set one."""
+    """Persist run outcome, enforce the shift contract, and guard against overdue plans."""
 
     def mutate(data: dict[str, Any]) -> None:
         data["last_run_id"] = result.run_id
@@ -2423,24 +2688,65 @@ def apply_run_result(result: RunResult, revision_before: int) -> None:
         data["last_wake_reason"] = result.reason
 
         revision_after = int(data.get("schedule_revision", 0))
-        if revision_after != revision_before:
-            if result.success:
-                data["retry_at"] = None
-            else:
-                data["retry_at"] = iso(now() + timedelta(minutes=FAILURE_BACKOFF_MINUTES))
-            return
+        scheduled = revision_after != revision_before
+        retry_at: datetime | None = None
+        guard_note = None
 
-        if result.success:
-            interval = int(data.get("default_interval_minutes", DEFAULT_INTERVAL_MINUTES))
-            data["next_wake_at"] = iso(now() + timedelta(minutes=interval))
-            data["schedule_source"] = "default"
-            data["schedule_revision"] = revision_before + 1
-            data["retry_at"] = None
+        if scheduled:
+            data["schedule_missing_streak"] = 0
+            candidate = parse_datetime(data.get("next_wake_at"))
+            if candidate is None:
+                candidate = now() + timedelta(
+                    minutes=int(data.get("default_interval_minutes", DEFAULT_INTERVAL_MINUTES))
+                )
+            if not result.success:
+                retry_at = now() + timedelta(minutes=FAILURE_BACKOFF_MINUTES)
+                if candidate is None or retry_at < candidate:
+                    candidate = retry_at
         else:
-            data["next_wake_at"] = iso(now() + timedelta(minutes=FAILURE_BACKOFF_MINUTES))
-            data["schedule_source"] = "retry"
+            streak = int(data.get("schedule_missing_streak", 0)) + 1
+            data["schedule_missing_streak"] = streak
+            candidate = now() + timedelta(minutes=SCHEDULE_MISSING_MINUTES)
+            data["schedule_source"] = "missing-enforced"
             data["schedule_revision"] = revision_before + 1
-            data["retry_at"] = iso(now() + timedelta(minutes=FAILURE_BACKOFF_MINUTES))
+            if not result.success:
+                retry_at = now() + timedelta(minutes=FAILURE_BACKOFF_MINUTES)
+                if retry_at < candidate:
+                    candidate = retry_at
+            log_event(
+                "schedule_missing",
+                run_id=result.run_id,
+                reason=result.reason,
+                streak=streak,
+            )
+
+        # 计划不允许逾期：下一次唤醒必须不晚于最早未完成待办的截止时间。
+        if os.environ.get("EDWARD_TODO_GUARD", "1") != "0":
+            earliest = earliest_open_todo_due()
+            if earliest is not None:
+                if earliest <= now():
+                    failed = int(data.get("todo_guard_streak", 0))
+                    wait_minutes = min(
+                        TODO_OVERDUE_WAKE_MAX_MINUTES,
+                        TODO_OVERDUE_WAKE_MINUTES * (2 ** min(failed, 4)),
+                    )
+                    data["todo_guard_streak"] = failed + 1
+                    guarded = now() + timedelta(minutes=wait_minutes)
+                else:
+                    data["todo_guard_streak"] = 0
+                    guarded = earliest - timedelta(minutes=TODO_GUARD_BUFFER_MINUTES)
+                    floored = now() + timedelta(minutes=1)
+                    if guarded < floored:
+                        guarded = floored
+                if candidate is None or guarded < candidate:
+                    candidate = guarded
+                    guard_note = "todo-due"
+            else:
+                data["todo_guard_streak"] = 0
+
+        data["next_wake_at"] = iso(candidate)
+        data["schedule_guard"] = guard_note
+        data["retry_at"] = iso(retry_at) if retry_at else None
 
     update_scheduler(mutate)
 
@@ -2854,12 +3160,147 @@ def cmd_team_status(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _python_module_ok(python: str, module: str) -> bool:
+    try:
+        completed = subprocess.run(
+            [python, "-c", f"import {module}"],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return completed.returncode == 0
+    except Exception:  # noqa: BLE001 - a missing interpreter counts as not installed
+        return False
+
+
+def _playwright_browser_ready() -> bool:
+    """Heuristic: look for an installed chromium build in the Playwright cache."""
+
+    roots = [
+        Path.home() / "Library" / "Caches" / "ms-playwright",
+        Path.home() / ".cache" / "ms-playwright",
+        Path.home() / "AppData" / "Local" / "ms-playwright",
+    ]
+    custom = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+    if custom:
+        roots.insert(0, Path(custom).expanduser())
+    for root in roots:
+        try:
+            if not root.is_dir():
+                continue
+            for child in root.iterdir():
+                if child.is_dir() and child.name.lower().startswith("chromium"):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def browser_deps_status() -> dict[str, Any]:
+    python = _python_bin()
+    playwright = _python_module_ok(python, "playwright")
+    selenium = _python_module_ok(python, "selenium")
+    return {
+        "python": python,
+        "playwright": playwright,
+        "selenium": selenium,
+        "browser_ready": playwright and _playwright_browser_ready(),
+    }
+
+
+def _print_browser_deps_hint(status: dict[str, Any]) -> None:
+    python = status.get("python") or "python3"
+    print("[edward] 浏览器自动化依赖未就绪（不影响调度器运行）。需要时手动安装：")
+    if not status.get("playwright"):
+        print(f"  {python} -m pip install playwright")
+    if not status.get("browser_ready"):
+        print(f"  {python} -m playwright install chromium")
+    print("  安装后执行：edward browser login --platform <id> --url <登录页>")
+
+
+def _pip_install(python: str, package: str) -> bool:
+    print(f"[edward] 正在安装 {package} ...")
+    try:
+        completed = subprocess.run(
+            [python, "-m", "pip", "install", package],
+            cwd=str(PROJECT_ROOT),
+            timeout=900,
+        )
+        return completed.returncode == 0
+    except Exception as exc:  # noqa: BLE001
+        print(f"[edward] 安装 {package} 失败: {exc}", file=sys.stderr)
+        return False
+
+
+def setup_browser_deps(mode: str = "prompt") -> dict[str, Any]:
+    """Detect browser automation deps and optionally install them at init time.
+
+    mode: prompt (ask on TTY), auto (install without asking), skip (只提示).
+    """
+
+    status = browser_deps_status()
+    if status["browser_ready"]:
+        print("[edward] 浏览器自动化依赖已就绪（playwright + chromium）。")
+        return {**status, "action": "none", "success": True}
+    if mode == "skip":
+        _print_browser_deps_hint(status)
+        return {**status, "action": "skipped", "success": False}
+    if mode == "prompt":
+        if not sys.stdin.isatty():
+            _print_browser_deps_hint(status)
+            return {**status, "action": "skipped-noninteractive", "success": False}
+        print("[edward] 未检测到浏览器自动化依赖（Playwright + chromium）。")
+        print("         它用于扫码登录 IT 平台、复用 cookie、运行免 AI 的自动化脚本。")
+        try:
+            answer = input("是否现在自动安装？[Y/n] ").strip().lower()
+        except EOFError:
+            answer = "n"
+        if answer not in {"", "y", "yes", "是"}:
+            _print_browser_deps_hint(status)
+            return {**status, "action": "declined", "success": False}
+
+    ok = True
+    if not status["playwright"]:
+        ok = _pip_install(status["python"], "playwright") and ok
+        status = browser_deps_status()
+    if status.get("playwright") and not status.get("browser_ready"):
+        print("[edward] 正在下载 chromium 内核 ...")
+        try:
+            completed = subprocess.run(
+                [status["python"], "-m", "playwright", "install", "chromium"],
+                cwd=str(PROJECT_ROOT),
+                timeout=1800,
+            )
+            ok = ok and completed.returncode == 0
+        except Exception as exc:  # noqa: BLE001
+            print(f"[edward] 下载 chromium 失败: {exc}", file=sys.stderr)
+            ok = False
+    status = browser_deps_status()
+    if status["browser_ready"]:
+        print("[edward] 浏览器自动化依赖安装完成。")
+    else:
+        _print_browser_deps_hint(status)
+    return {**status, "action": "installed" if ok else "failed", "success": bool(status["browser_ready"])}
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     try:
         init_workspace()
     except Exception as exc:  # noqa: BLE001
         print(f"[edward] init 失败: {exc}", file=sys.stderr)
         return 1
+
+    if getattr(args, "no_browser_deps", False):
+        mode = "skip"
+    elif getattr(args, "install_browser_deps", False) or getattr(args, "yes", False):
+        mode = "auto"
+    else:
+        mode = "prompt"
+    try:
+        setup_browser_deps(mode)
+    except Exception as exc:  # noqa: BLE001 - dependency setup must not fail init
+        print(f"[edward] 浏览器依赖检查失败（不影响调度器）: {exc}", file=sys.stderr)
     return 0
 
 
@@ -2896,6 +3337,74 @@ def cmd_schedule(args: argparse.Namespace) -> int:
     print(f"下次唤醒: {iso(target)}（{delta}{suffix}）")
     print("调度来源: agent")
     log_event("schedule_set", next_wake_at=iso(target), source="agent")
+    return 0
+
+
+def work_mode_payload(scheduler: dict[str, Any] | None = None) -> dict[str, Any]:
+    data = scheduler if scheduler is not None else load_scheduler()
+    mode = normalize_work_mode(data.get("work_mode"))
+    return {
+        "work_mode": mode,
+        "label": WORK_MODE_LABELS.get(mode, mode),
+        "presence_ttl_seconds": presence_ttl_seconds(data),
+        "presence": presence_snapshot(data),
+    }
+
+
+def cmd_work_mode(args: argparse.Namespace) -> int:
+    updates: dict[str, Any] = {}
+    if getattr(args, "mode", None):
+        updates["work_mode"] = normalize_work_mode(args.mode)
+    if getattr(args, "presence_ttl", None):
+        raw_ttl = str(args.presence_ttl).strip().lower()
+        try:
+            if re.fullmatch(r"\d+(?:\.\d+)?", raw_ttl):
+                ttl = int(float(raw_ttl))
+            else:
+                ttl = int(parse_duration(raw_ttl).total_seconds())
+        except argparse.ArgumentTypeError as exc:
+            print(f"[edward] {exc}", file=sys.stderr)
+            return 2
+        updates["presence_ttl_seconds"] = max(10, ttl)
+
+    if updates:
+        def mutate(data: dict[str, Any]) -> None:
+            for key, value in updates.items():
+                data[key] = value
+
+        update_scheduler(mutate)
+        log_event("work_mode_set", **updates)
+
+    payload = work_mode_payload()
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"上班模式: {payload['work_mode']}（{payload['label']}）")
+    print(f"在场判定窗口: {payload['presence_ttl_seconds']}s")
+    presence = payload["presence"]
+    status_text = "在场" if presence.get("present") else "不在场"
+    print(
+        f"当前在场: {status_text}"
+        f" last_seen={presence.get('last_seen_at') or '—'}"
+        f" source={presence.get('source') or '—'}"
+        + (" env_override=1" if presence.get("env_override") else "")
+    )
+    if payload["work_mode"] == "attended" and not presence.get("present"):
+        print("提示: 定时到点会被挂起，等 UI 打开/有回复/运行 `edward presence` 后才触发。")
+    return 0
+
+
+def cmd_presence(args: argparse.Namespace) -> int:
+    payload = touch_presence(getattr(args, "source", None) or "cli")
+    snapshot = presence_snapshot()
+    if args.json:
+        print(json.dumps({"presence": snapshot, **payload}, ensure_ascii=False, indent=2))
+        return 0
+    print(
+        f"已记录在场心跳: {payload['last_seen_at']} source={payload['source']} "
+        f"(ttl={snapshot.get('ttl_seconds')}s)"
+    )
     return 0
 
 
@@ -2937,8 +3446,9 @@ def cmd_stop(args: argparse.Namespace) -> int:
 def cmd_status(args: argparse.Namespace) -> int:
     scheduler = load_scheduler()
     daemon = load_json(DAEMON_FILE, {})
-    pid = daemon.get("pid")
-    running = pid_alive(pid)
+    daemon_state = daemon_snapshot()
+    pid = daemon_state.get("pid")
+    running = bool(daemon_state.get("running"))
     current_replies = scan_replies()
     seen = scheduler.get("seen_replies", {})
     pending = [
@@ -2966,12 +3476,24 @@ def cmd_status(args: argparse.Namespace) -> int:
     todo_stats = todo_summary(todo_data)
     team_stats = team_summary(load_team())
 
+    work_mode = normalize_work_mode(scheduler.get("work_mode"))
+    presence_state = presence_snapshot(scheduler)
     payload = {
         "project_root": str(PROJECT_ROOT),
         "edward_root": str(EDWARD_ROOT),
         "initialized": (EXECUTION_DIR / "goal.md").exists(),
         "scheduler": scheduler,
-        "daemon": {**daemon, "pid": pid, "running": running},
+        "daemon": {**daemon, **daemon_state, "pid": pid, "running": running},
+        "work_mode": work_mode,
+        "presence": presence_state,
+        "auto_collect": {
+            "enabled": bool(scheduler.get("auto_collect", True)),
+            "interval_minutes": scheduler.get(
+                "collect_interval_minutes", DEFAULT_COLLECT_INTERVAL_MINUTES
+            ),
+            "last_collect_at": scheduler.get("last_collect_at"),
+            "last_collect_health": scheduler.get("last_collect_health"),
+        },
         "pending_replies": pending,
         "report_count": len(list(REPORTS_DIR.glob("*.md"))),
         "reply_count": len(current_replies),
@@ -2996,15 +3518,43 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"  workspace: {EDWARD_ROOT}")
     print(f"  initialized: {'yes' if payload['initialized'] else 'no'}")
     print(f"  daemon:    {'running (pid ' + str(pid) + ')' if running else 'stopped'}")
+    if running:
+        if daemon_state.get("stale"):
+            print(
+                "             ⚠ 心跳过期: "
+                f"{daemon_state.get('heartbeat_age_seconds')}s 未更新，疑似卡死"
+            )
+        else:
+            print(
+                "             heartbeat: "
+                f"{daemon_state.get('heartbeat_at') or '未知'} "
+                f"({daemon_state.get('heartbeat_age_seconds')}s ago)"
+            )
     print(f"  paused:    {'yes' if scheduler.get('paused') else 'no'}")
+    print(
+        f"  work mode: {work_mode}（{WORK_MODE_LABELS.get(work_mode, work_mode)}）"
+        f" presence={'yes' if presence_state.get('present') else 'no'}"
+        f" source={presence_state.get('source') or '—'}"
+        f" ttl={presence_state.get('ttl_seconds')}s"
+    )
     print(
         "  next wake: "
         f"{iso(next_wake) if next_wake else '未设置'}"
         f"（{human_delta(next_wake)}）"
         f" source={scheduler.get('schedule_source', 'unknown')}"
+        f" guard={scheduler.get('schedule_guard') or '—'}"
     )
     print(f"  wake on reply: {'yes' if scheduler.get('wake_on_reply', True) else 'no'}")
     print(f"  default interval: {scheduler.get('default_interval_minutes', DEFAULT_INTERVAL_MINUTES)}m")
+    print(
+        "  auto refresh: "
+        f"{'on' if scheduler.get('auto_collect', True) else 'off'} "
+        f"every {scheduler.get('collect_interval_minutes', DEFAULT_COLLECT_INTERVAL_MINUTES)}m "
+        f"last={scheduler.get('last_collect_at') or 'never'}"
+    )
+    streak = int(scheduler.get("schedule_missing_streak", 0) or 0)
+    if streak:
+        print(f"  shift contract: ⚠ 连续 {streak} 次未指定下次上班时间")
     if retry_at and now() < retry_at:
         print(f"  retry in:  {human_delta(retry_at)}")
     print(f"  last run:  {scheduler.get('last_run_id') or '无'}")
@@ -3052,7 +3602,8 @@ def cmd_collect(args: argparse.Namespace) -> int:
     if args.metric and not any(str(item.get("id")) == args.metric for item in metrics):
         print(f"[edward] 找不到指标: {args.metric}", file=sys.stderr)
         return 2
-    latest = collect_metrics(only=args.metric, quiet=args.quiet or args.json)
+    with file_lock(COLLECT_LOCK_FILE, blocking=True):
+        latest = collect_metrics(only=args.metric, quiet=args.quiet or args.json)
     if args.json:
         print(json.dumps(latest, ensure_ascii=False, indent=2))
     return 0 if latest["health"]["failed"] == 0 else 1
@@ -3073,6 +3624,7 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
 
 
 def cmd_run_now(args: argparse.Namespace) -> int:
+    touch_presence("run-now")
     if not (EXECUTION_DIR / "goal.md").exists():
         try:
             init_workspace(quiet=True)
@@ -3097,7 +3649,202 @@ def cmd_run_now(args: argparse.Namespace) -> int:
         if result.success:
             mark_replies_seen(unseen)
         apply_run_result(result, revision_before)
+        heal_daemon_if_needed()
     return 0 if result.success else 1
+
+
+def heal_daemon_if_needed() -> dict[str, Any]:
+    """Make sure the timer daemon is alive after a manually triggered shift."""
+
+    snap = daemon_snapshot()
+    if snap.get("running"):
+        return snap
+    if os.environ.get("EDWARD_DAEMON_RUN") == "1":
+        return snap
+    if os.environ.get("EDWARD_AUTOHEAL_DAEMON", "1") == "0":
+        return snap
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        output = (LOG_DIR / "daemon.out").open("ab", buffering=0)
+        if FROZEN:
+            cmd = [sys.executable, "serve", "--daemon"]
+        else:
+            cmd = [sys.executable, str(Path(__file__).resolve()), "serve", "--daemon"]
+        child_env = {key: value for key, value in os.environ.items() if not key.startswith("_PYI_")}
+        subprocess.Popen(
+            cmd,
+            cwd=str(PROJECT_ROOT),
+            stdout=output,
+            stderr=output,
+            start_new_session=True,
+            env=child_env,
+        )
+        output.close()
+        time.sleep(1.5)
+        snap = daemon_snapshot()
+        log_event("daemon_autoheal", running=bool(snap.get("running")), pid=snap.get("pid"))
+        print(f"[edward] 已尝试重启守护进程: {'running pid=' + str(snap.get('pid')) if snap.get('running') else 'failed'}")
+    except Exception as exc:  # noqa: BLE001 - healing is best effort
+        log_event("daemon_autoheal_error", error=str(exc))
+        print(f"[edward] 重启守护进程失败: {exc}", file=sys.stderr)
+    return snap
+
+
+def cmd_ensure_daemon(args: argparse.Namespace) -> int:
+    snap = heal_daemon_if_needed()
+    if args.json:
+        print(json.dumps(snap, ensure_ascii=False, indent=2))
+    elif snap.get("running"):
+        print(f"守护进程运行中: pid={snap.get('pid')}")
+    else:
+        print("守护进程未运行。")
+        return 1
+    return 0
+
+
+def cmd_refresh(args: argparse.Namespace) -> int:
+    """Run the periodic dashboard refresh loop, standalone or once for cron."""
+
+    if args.once:
+        latest = run_auto_collect(force=True)
+        if latest is None:
+            if args.json:
+                print(json.dumps({"ok": False, "error": "refresh failed"}, ensure_ascii=False))
+            return 1
+        health = latest.get("health", {})
+        if args.json:
+            print(json.dumps(latest, ensure_ascii=False, indent=2))
+        elif not args.quiet:
+            print(
+                f"已刷新: ok={health.get('ok', 0)} failed={health.get('failed', 0)} "
+                f"skipped={health.get('skipped', 0)}"
+            )
+        return 0 if health.get("failed", 0) == 0 else 1
+
+    interval_seconds = None
+    if args.interval:
+        try:
+            interval_seconds = parse_duration(args.interval).total_seconds()
+        except argparse.ArgumentTypeError as exc:
+            print(f"[edward] {exc}", file=sys.stderr)
+            return 2
+    stopping = threading.Event()
+
+    def handle_signal(signum, frame):  # noqa: ANN001
+        stopping.set()
+        print(f"\n[edward] 收到信号 {signum}，刷新进程退出 ...")
+
+    previous = {}
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            previous[sig] = signal.signal(sig, handle_signal)
+        except (ValueError, OSError):
+            pass
+
+    print("Edward 定时刷新进程已启动。Ctrl+C 退出。")
+    next_at = now()
+    try:
+        while not stopping.is_set():
+            if now() >= next_at:
+                latest = run_auto_collect(force=True)
+                if latest is not None and not args.quiet:
+                    health = latest.get("health", {})
+                    print(
+                        f"[{iso(now())}] 刷新完成 ok={health.get('ok', 0)} "
+                        f"failed={health.get('failed', 0)}"
+                    )
+                if interval_seconds is not None:
+                    wait_seconds = interval_seconds
+                else:
+                    data = load_scheduler()
+                    wait_seconds = int(
+                        data.get("collect_interval_minutes", DEFAULT_COLLECT_INTERVAL_MINUTES)
+                    ) * 60
+                next_at = now() + timedelta(seconds=max(COLLECT_MIN_INTERVAL_SECONDS, wait_seconds))
+            remaining = (next_at - now()).total_seconds()
+            stopping.wait(min(COLLECT_TICK_SECONDS, max(1.0, remaining)))
+    finally:
+        for sig, handler in previous.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
+        print("Edward 定时刷新进程已停止。")
+    return 0
+
+
+def _tool_path(name: str) -> Path | None:
+    candidates = [
+        TOOLS_DIR / name,
+        PROJECT_ROOT / "tools" / name,
+        TEMPLATES_DIR / "tools" / name,
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _python_bin() -> str:
+    if FROZEN:
+        return os.environ.get("EDWARD_PYTHON") or shutil.which("python3") or "python3"
+    return sys.executable or "python3"
+
+
+def cmd_browser(args: argparse.Namespace) -> int:
+    tool = _tool_path("it_platform.py")
+    if tool is None:
+        print(
+            "[edward] 找不到 tools/it_platform.py。请确认已安装 .opencode/tools/。",
+            file=sys.stderr,
+        )
+        return 1
+
+    command = [_python_bin(), str(tool), args.browser_command]
+    sub = args.browser_command
+    if sub == "install":
+        command += ["--browser", args.browser]
+    elif sub == "login":
+        command += ["--platform", args.platform, "--url", args.url, "--engine", args.engine]
+        if args.success_url_regex:
+            command += ["--success-url-regex", args.success_url_regex]
+        if args.success_selector:
+            command += ["--success-selector", args.success_selector]
+        command += ["--timeout", str(args.timeout)]
+        if args.enter_to_finish:
+            command.append("--enter-to-finish")
+    elif sub == "do":
+        command += ["--platform", args.platform, "--script", args.script]
+        if args.headless is True:
+            command.append("--headless")
+        elif args.headless is False:
+            command.append("--headed")
+        if args.value_var:
+            command += ["--value-var", args.value_var]
+        if getattr(args, "metric_id", None):
+            command += ["--metric-id", args.metric_id]
+        if args.json:
+            command.append("--json")
+    elif sub == "cookies":
+        command += ["--platform", args.platform]
+        if args.show_values:
+            command.append("--show-values")
+        if args.json:
+            command.append("--json")
+    elif sub == "list":
+        if args.json:
+            command.append("--json")
+
+    env = os.environ.copy()
+    env["EDWARD_PROJECT_ROOT"] = str(PROJECT_ROOT)
+    env["EDWARD_PLATFORM_DIR"] = str(PLATFORM_STATE_DIR)
+    env["EDWARD_AUTOMATION_DIR"] = str(AUTOMATION_DIR)
+    try:
+        completed = subprocess.run(command, cwd=str(PROJECT_ROOT), env=env)
+    except FileNotFoundError:
+        print(f"[edward] 找不到 Python 解释器: {command[0]}", file=sys.stderr)
+        return 1
+    return int(completed.returncode)
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -3147,10 +3894,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
         print("Edward 服务已经在运行。", file=sys.stderr)
         return 1
 
+    os.environ["EDWARD_DAEMON_RUN"] = "1"
     stopping = {"value": False}
+    stop_event = threading.Event()
 
     def handle_signal(signum, frame):  # noqa: ANN001
         stopping["value"] = True
+        stop_event.set()
         print(f"\n[edward] 收到信号 {signum}，准备退出 ...")
 
     previous_handlers = {}
@@ -3162,6 +3912,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "started_at": iso(now()),
         "version": VERSION,
         "project_root": str(PROJECT_ROOT),
+        "heartbeat_at": iso(now()),
     }
     try:
         write_json_atomic(DAEMON_FILE, daemon_info)
@@ -3191,10 +3942,38 @@ def cmd_serve(args: argparse.Namespace) -> int:
             log_event("ui_error", error=str(exc))
             print(f"[edward] UI 启动失败，调度继续: {exc}", file=sys.stderr)
 
+    auto_collect_enabled = not bool(getattr(args, "no_auto_collect", False)) and (
+        os.environ.get("EDWARD_AUTO_COLLECT", "1") != "0"
+    )
+    if auto_collect_enabled and not args.once and not args.dry_run:
+        def auto_collect_loop() -> None:
+            while not stop_event.is_set():
+                try:
+                    run_auto_collect()
+                except Exception as exc:  # noqa: BLE001 - keep refreshing next tick
+                    log_event("auto_collect_loop_error", error=str(exc))
+                stop_event.wait(COLLECT_TICK_SECONDS)
+
+        threading.Thread(target=auto_collect_loop, name="edward-auto-collect", daemon=True).start()
+        print(
+            "自动刷新: 已启用（每 "
+            f"{DEFAULT_COLLECT_INTERVAL_MINUTES}m 兜底，按 scheduler.collect_interval_minutes 生效）"
+        )
+
     watcher = ReplyWatcher()
     exit_code = 0
+    last_heartbeat = now()
+    last_presence_log: float | None = None
     try:
         while not stopping["value"]:
+            if (now() - last_heartbeat).total_seconds() >= DAEMON_HEARTBEAT_SECONDS:
+                daemon_info["heartbeat_at"] = iso(now())
+                try:
+                    write_json_atomic(DAEMON_FILE, daemon_info)
+                except Exception as exc:  # noqa: BLE001 - heartbeat is best effort
+                    log_event("heartbeat_error", error=str(exc))
+                last_heartbeat = now()
+
             scheduler = load_scheduler()
 
             if scheduler.get("paused"):
@@ -3216,6 +3995,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
             wake_replies = [info for info in reply_ready if reply_wants_wake(Path(info["path"]))]
             silent_replies = [info for info in reply_ready if info not in wake_replies]
+            if reply_ready:
+                touch_presence("report-reply")
             if silent_replies:
                 mark_replies_seen(silent_replies)
                 log_event("reply_silent", files=[info["name"] for info in silent_replies])
@@ -3224,6 +4005,21 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 reason = "reply"
                 reply_paths = [info["path"] for info in wake_replies]
             elif is_due(scheduler):
+                work_mode = normalize_work_mode(scheduler.get("work_mode"))
+                if work_mode == "attended" and not human_present(scheduler):
+                    monotonic_now = time.monotonic()
+                    if last_presence_log is None or monotonic_now - last_presence_log >= 60:
+                        log_event(
+                            "wake_suppressed",
+                            reason="interval",
+                            mode=work_mode,
+                            presence=presence_snapshot(scheduler),
+                        )
+                        last_presence_log = monotonic_now
+                    if args.once:
+                        break
+                    time.sleep(LOOP_TICK_SECONDS)
+                    continue
                 reason = "interval"
                 reply_paths = []
             else:
@@ -3257,8 +4053,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
         print(f"[edward] 服务异常: {exc}", file=sys.stderr)
         exit_code = 1
     finally:
+        stop_event.set()
         daemon_info["stopped_at"] = iso(now())
         daemon_info["pid"] = None
+        daemon_info["heartbeat_at"] = None
         write_json_atomic(DAEMON_FILE, daemon_info)
         log_event("serve_stop", pid=os.getpid())
         print("Edward 服务已停止。")
@@ -3596,6 +4394,8 @@ def ui_status_payload() -> dict[str, Any]:
         "last_run_exit": scheduler.get("last_run_exit"),
         "last_wake_reason": scheduler.get("last_wake_reason"),
         "paused": bool(scheduler.get("paused")),
+        "work_mode": normalize_work_mode(scheduler.get("work_mode")),
+        "presence": presence_snapshot(scheduler),
         "schedule_source": scheduler.get("schedule_source"),
         "default_interval_minutes": scheduler.get("default_interval_minutes", DEFAULT_INTERVAL_MINUTES),
         "wake_on_reply": bool(scheduler.get("wake_on_reply", True)),
@@ -4224,6 +5024,9 @@ def ui_layout(config: dict[str, Any], title: str, active: str, content: str, sta
     phase = html_lib.escape(str(status.get("phase") or "—"))
     daemon_running = status.get("daemon", {}).get("running")
     daemon_text = "服务在线" if daemon_running else "服务离线"
+    work_mode = html_lib.escape(str(status.get("work_mode") or DEFAULT_WORK_MODE))
+    presence_text = "在场" if status.get("presence", {}).get("present") else "无人"
+    presence_url_js = json.dumps(ui_url(base_path, "/api/presence"))
 
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -4246,6 +5049,7 @@ def ui_layout(config: dict[str, Any], title: str, active: str, content: str, sta
     <div class="status-row">
       <span class="pill">阶段 <b>{phase}</b></span>
       <span class="pill{paused_class}"><span class="dot"></span>{paused_text}</span>
+      <span class="pill">模式 <b>{work_mode}</b> · {presence_text}</span>
       <span class="pill">下次唤醒 <b>{next_display}</b></span>
       <span class="pill">上次运行 <b>{last_run}</b></span>
       <span class="pill">{daemon_text}</span>
@@ -4276,6 +5080,15 @@ def ui_layout(config: dict[str, Any], title: str, active: str, content: str, sta
     function tick(){{ el.textContent=fmt(target-Date.now()); }}
     tick(); setInterval(tick,1000);
   }});
+  var presenceUrl = {presence_url_js};
+  function pulse(){{
+    if (document.visibilityState === 'visible') {{
+      fetch(presenceUrl, {{credentials: 'same-origin'}}).catch(function(){{}});
+    }}
+  }}
+  pulse();
+  setInterval(pulse, {PRESENCE_POLL_SECONDS * 1000});
+  document.addEventListener('visibilitychange', pulse);
 }})();
 </script>
 </body>
@@ -4852,6 +5665,12 @@ def ui_make_handler(config: dict[str, Any], csrf: str):
             supplied = form.get("csrf", "")
             return bool(supplied) and secrets.compare_digest(supplied, csrf)
 
+        def _mark_presence(self, source: str = "ui") -> None:
+            try:
+                touch_presence(source)
+            except Exception as exc:  # noqa: BLE001 - presence must never break a request
+                log_event("presence_touch_error", error=str(exc))
+
         def _serve_custom(self, relative: str) -> None:
             root = Path(config["document_root"]).resolve()
             cleaned = unquote(relative).lstrip("/")
@@ -4921,6 +5740,14 @@ def ui_make_handler(config: dict[str, Any], csrf: str):
             if subpath == "/healthz":
                 self._send_json({"ok": True, "version": VERSION})
                 return
+
+            if subpath == "/api/presence":
+                self._mark_presence("ui")
+                self._send_json({"ok": True, "presence": presence_snapshot()})
+                return
+
+            if not subpath.startswith("/api/"):
+                self._mark_presence("ui")
 
             if subpath == "/":
                 self._send_html(ui_page_dashboard(config))
@@ -5033,6 +5860,8 @@ def ui_make_handler(config: dict[str, Any], csrf: str):
             if not self._csrf_ok(form):
                 self._send_error_page(403, "CSRF token 无效")
                 return
+
+            self._mark_presence("ui")
 
             if subpath == "/login":
                 if not token:
@@ -5190,6 +6019,17 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     init_parser = subparsers.add_parser("init", help="创建 edward/ 三域工件目录")
+    init_parser.add_argument(
+        "--yes", action="store_true", help="依赖缺失时自动安装浏览器自动化依赖，不再询问"
+    )
+    init_parser.add_argument(
+        "--install-browser-deps", dest="install_browser_deps", action="store_true",
+        help="自动安装 Playwright + chromium（无需询问）",
+    )
+    init_parser.add_argument(
+        "--no-browser-deps", dest="no_browser_deps", action="store_true",
+        help="跳过浏览器依赖检测与安装",
+    )
     init_parser.set_defaults(func=cmd_init)
 
     serve_parser = subparsers.add_parser("serve", help="启动调度服务")
@@ -5198,6 +6038,9 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--dry-run", action="store_true", help="只打印将执行的命令，不调用 opencode")
     serve_parser.add_argument("--ui", action="store_true", help="强制启动本地 UI")
     serve_parser.add_argument("--no-ui", action="store_true", help="不启动本地 UI")
+    serve_parser.add_argument(
+        "--no-auto-collect", dest="no_auto_collect", action="store_true", help="不启动看板自动刷新线程"
+    )
     serve_parser.add_argument("--ui-host", dest="ui_host", help="UI 监听地址")
     serve_parser.add_argument("--ui-port", dest="ui_port", type=int, help="UI 端口")
     serve_parser.add_argument("--ui-token", dest="ui_token", help="UI 访问 token")
@@ -5232,6 +6075,61 @@ def build_parser() -> argparse.ArgumentParser:
     dashboard_parser = subparsers.add_parser("dashboard", help="从最新数据重新渲染看板")
     dashboard_parser.add_argument("--json", action="store_true", help="输出 latest.json")
     dashboard_parser.set_defaults(func=cmd_dashboard)
+
+    refresh_parser = subparsers.add_parser(
+        "refresh", help="定时刷新看板数据（独立进程；--once 供 cron/launchd 调用）"
+    )
+    refresh_parser.add_argument("--once", action="store_true", help="只刷新一次后退出（适合 cron）")
+    refresh_parser.add_argument("--interval", help="刷新间隔，如 15m、1h；默认读 scheduler.collect_interval_minutes")
+    refresh_parser.add_argument("--quiet", action="store_true", help="不打印每轮摘要")
+    refresh_parser.add_argument("--json", action="store_true", help="--once 时输出 latest.json")
+    refresh_parser.set_defaults(func=cmd_refresh)
+
+    ensure_parser = subparsers.add_parser("ensure-daemon", help="守护进程未运行时自动拉起")
+    ensure_parser.add_argument("--json", action="store_true", help="输出 JSON")
+    ensure_parser.set_defaults(func=cmd_ensure_daemon)
+
+    browser_parser = subparsers.add_parser(
+        "browser", help="Playwright/WebDriver 平台操作：扫码登录存 cookie、用 cookie 跑脚本"
+    )
+    browser_sub = browser_parser.add_subparsers(dest="browser_command", required=True)
+
+    browser_install = browser_sub.add_parser("install", help="安装浏览器内核（playwright install）")
+    browser_install.add_argument("--browser", default="chromium", help="浏览器内核，默认 chromium")
+    browser_install.set_defaults(func=cmd_browser)
+
+    browser_login = browser_sub.add_parser("login", help="打开浏览器让人扫码登录并保存 cookie/storage_state")
+    browser_login.add_argument("--platform", required=True, help="平台标识，如 grafana、jira")
+    browser_login.add_argument("--url", required=True, help="登录页地址")
+    browser_login.add_argument("--engine", choices=("playwright", "selenium"), default="playwright")
+    browser_login.add_argument("--success-url-regex", dest="success_url_regex", help="登录成功后的 URL 正则")
+    browser_login.add_argument("--success-selector", dest="success_selector", help="登录成功后出现的元素选择器")
+    browser_login.add_argument("--timeout", type=int, default=600, help="等待登录超时秒数，默认 600")
+    browser_login.add_argument(
+        "--enter-to-finish", dest="enter_to_finish", action="store_true", help="登录后回车确认保存"
+    )
+    browser_login.set_defaults(func=cmd_browser)
+
+    browser_do = browser_sub.add_parser("do", help="加载已保存的 cookie，执行固定操作脚本（recipe）")
+    browser_do.add_argument("--platform", required=True, help="平台标识")
+    browser_do.add_argument("--script", "-f", required=True, help="recipe JSON 路径")
+    browser_do.add_argument("--headless", dest="headless", action="store_true", help="无头运行")
+    browser_do.add_argument("--headed", dest="headless", action="store_false", help="有头运行（默认按 recipe）")
+    browser_do.set_defaults(headless=None)
+    browser_do.add_argument("--value-var", dest="value_var", help="把某个变量作为 value 输出，便于接入指标采集")
+    browser_do.add_argument("--metric-id", dest="metric_id", help="覆盖输出 id，对接 metrics.json")
+    browser_do.add_argument("--json", action="store_true", help="输出 JSON 结果")
+    browser_do.set_defaults(func=cmd_browser)
+
+    browser_list = browser_sub.add_parser("list", help="列出已登录的平台")
+    browser_list.add_argument("--json", action="store_true", help="输出 JSON")
+    browser_list.set_defaults(func=cmd_browser)
+
+    browser_cookies = browser_sub.add_parser("cookies", help="查看某个平台保存的 cookie 概况")
+    browser_cookies.add_argument("--platform", required=True, help="平台标识")
+    browser_cookies.add_argument("--show-values", dest="show_values", action="store_true", help="打印 cookie 值")
+    browser_cookies.add_argument("--json", action="store_true", help="输出 JSON")
+    browser_cookies.set_defaults(func=cmd_browser)
 
     todo_parser = subparsers.add_parser("todo", help="管理跨班次待办清单")
     todo_sub = todo_parser.add_subparsers(dest="todo_command", required=True)
@@ -5320,6 +6218,22 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser = subparsers.add_parser("run-now", help="立即触发一个班次")
     run_parser.add_argument("--dry-run", action="store_true", help="只打印将执行的命令")
     run_parser.set_defaults(func=cmd_run_now)
+
+    work_mode_parser = subparsers.add_parser(
+        "work-mode",
+        help="查看/切换上班模式：auto 自动定时（默认必触发）| attended 有人在场才触发",
+    )
+    work_mode_parser.add_argument("mode", nargs="?", choices=WORK_MODES, help="要切换到的上班模式")
+    work_mode_parser.add_argument(
+        "--presence-ttl", dest="presence_ttl", help="有人在场判定窗口，如 5m、300s；默认 300s"
+    )
+    work_mode_parser.add_argument("--json", action="store_true", help="输出 JSON")
+    work_mode_parser.set_defaults(func=cmd_work_mode)
+
+    presence_parser = subparsers.add_parser("presence", help="记录一次人类在场心跳")
+    presence_parser.add_argument("--source", default="cli", help="心跳来源标识，默认 cli")
+    presence_parser.add_argument("--json", action="store_true", help="输出 JSON")
+    presence_parser.set_defaults(func=cmd_presence)
 
     pause_parser = subparsers.add_parser("pause", help="暂停调度")
     pause_parser.set_defaults(func=cmd_pause)

@@ -36,6 +36,8 @@
 - 固定采集脚本：`edward/execution/dashboard/collectors/`
 - 人读看板：`edward/execution/dashboard/dashboard.md`
 - 机器数字：`edward/execution/dashboard/data/latest.json`
+- 自动刷新：守护进程内置（`collect_interval_minutes`）或独立 `edward refresh`
+- 平台自动化：`edward/execution/automation/`（recipe 固化，重复操作不再占用 AI）
 - 最后刷新：
 - 采集失败 / 待补指标：
 
