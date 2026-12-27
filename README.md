@@ -31,6 +31,7 @@ Edward 的脑子分成三块地，边界清清楚楚：
 - **盯盘**：把每个 KPI 变成固定采集脚本，守护进程**自动定时刷新**，数据不等你打开页面才更新。
 - **调研**：先调用自己的知识库，再自动联网查竞品、论文、官方文档和最新趋势；把发现变成假设和实验，持续迭代，直到 KPI 达标，一条路走不通就换手段。
 - **举措论证**：确认人类意图与目标后不拍脑袋，举措必须来自严密调研、证据收集、根因诊断和冷静的多方案对比；写成 `initiatives.md` 评审通过才实施。
+- **自我迭代（RSI）**：定期度量自身班次成功率/耗时/稳定性/目标贡献，发现瓶颈就写提案、做实验、验证有效才推广、无效回滚（`edward evolution metrics|snapshot|verify|rollback|done`）。
 - **体检**：上工先查守护进程是否还活着，挂了先拉起来，确保下一班还会被叫醒。
 - **记账**：跨班次待办清清楚楚，逾期、今日到期优先办；计划不允许逾期，下一次唤醒会被夹到最早截止之前。
 - **汇报**：写这一班的战报，列出阻塞和要你拍板的事，再**强制声明**下次几点上班。
@@ -111,6 +112,20 @@ python3 dist/edward-installer.pyz --cli --target /path/to/你的项目 --init --
 .opencode/bin/edward work-mode attended --presence-ttl 5m   # 人工切换：有人在场才触发
 .opencode/bin/edward work-mode auto           # 恢复默认自动定时
 ```
+
+### 自我迭代（RSI）
+
+Edward 会定期复盘和改造自己：先用 `edward evolution metrics` 生成自身 KPI 快照（班次成功率、耗时、稳定性、KPI 达成、台账新鲜度等），发现瓶颈后在 `edward/execution/evolution/proposals.md` 写提案，按「基线 → 单变量改动 → verify → canary → 推广/回滚」闭环执行；受保护自身资源改动需人类批准。
+
+```bash
+.opencode/bin/edward evolution metrics              # 生成 self-metrics.json
+.opencode/bin/edward evolution snapshot --label P-001   # 改动前备份
+.opencode/bin/edward evolution verify               # 必需通过的自检
+.opencode/bin/edward evolution rollback             # 失败/回归时回滚最近快照
+.opencode/bin/edward evolution done --note "本轮总结"  # 收工重置复盘周期
+```
+
+默认每 5 班自动触发一次自我迭代复盘（`state/scheduler.json` 的 `evolution_interval_shifts` 可调），也可因连续失败、KPI 停滞/回退、事故或人类要求触发。
 
 ### 数据自动刷新
 

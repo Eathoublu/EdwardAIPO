@@ -17,6 +17,7 @@ The service is intentionally dependency-free (Python standard library only):
   * work-mode select on-duty mode: auto (default, scheduled wake is mandatory) or
               attended (never force-trigger; only wake while a human is present)
   * presence  record a human-presence heartbeat (UI also does this automatically)
+  * evolution RSI self-improvement: self metrics, snapshots, verify, rollback, cycle done
   * run-now   trigger a shift immediately (auto-heals the daemon afterwards)
   * pause / resume / stop
 """
@@ -127,6 +128,8 @@ DASHBOARD_LATEST_FILE = DASHBOARD_DATA_DIR / "latest.json"
 AUTOMATION_DIR = EXECUTION_DIR / "automation"
 RESEARCH_DIR = EXECUTION_DIR / "research"
 EXPERIMENTS_DIR = EXECUTION_DIR / "experiments"
+EVOLUTION_DIR = EXECUTION_DIR / "evolution"
+SELF_METRICS_FILE = EVOLUTION_DIR / "self-metrics.json"
 CODEX_DIR = EDWARD_ROOT / "codex"
 KNOWLEDGE_DIR = EDWARD_ROOT / "knowledge"
 
@@ -150,6 +153,16 @@ DOC_EDITS_FILE = STATE_DIR / "doc-edits.json"
 TEAM_SYNC_FILE = STATE_DIR / "team-sync.json"
 PLATFORM_STATE_DIR = STATE_DIR / "platforms"
 PRESENCE_FILE = STATE_DIR / "presence.json"
+EVOLUTION_BACKUP_DIR = STATE_DIR / "evolution-backups"
+
+SELF_RESOURCE_PATHS = (
+    "agents/edward.md",
+    "templates",
+    "skills",
+    "scripts/edward.py",
+)
+DEFAULT_EVOLUTION_INTERVAL_SHIFTS = 5
+EVENT_LOG_TAIL_BYTES = 2_000_000
 
 WORK_MODES = ("auto", "attended")
 WORK_MODE_LABELS = {
@@ -227,6 +240,9 @@ EXECUTION_DOCS = {
     "initiatives": ("举措论证 Initiatives", EXECUTION_DIR / "initiatives.md"),
     "research": ("调研台账 Research", RESEARCH_DIR / "README.md"),
     "experiments": ("实验台账 Experiments", EXPERIMENTS_DIR / "README.md"),
+    "evolution": ("自我迭代 Evolution", EVOLUTION_DIR / "README.md"),
+    "evolution_proposals": ("迭代提案 Evolution Proposals", EVOLUTION_DIR / "proposals.md"),
+    "evolution_changelog": ("迭代变更日志 Evolution Changelog", EVOLUTION_DIR / "changelog.md"),
     "current_state": ("当前状态", EXECUTION_DIR / "current_state.md"),
 }
 
@@ -252,6 +268,9 @@ ARTIFACT_MAP = {
     "execution/research/README.md": RESEARCH_DIR / "README.md",
     "execution/experiments/README.md": EXPERIMENTS_DIR / "README.md",
     "execution/initiatives.md": EXECUTION_DIR / "initiatives.md",
+    "execution/evolution/README.md": EVOLUTION_DIR / "README.md",
+    "execution/evolution/proposals.md": EVOLUTION_DIR / "proposals.md",
+    "execution/evolution/changelog.md": EVOLUTION_DIR / "changelog.md",
     "codex/index.md": CODEX_DIR / "index.md",
     "codex/constraints.md": CODEX_DIR / "constraints.md",
     "knowledge/index.md": KNOWLEDGE_DIR / "index.md",
@@ -507,6 +526,11 @@ def default_scheduler() -> dict[str, Any]:
         "schedule_source": "default",
         "schedule_revision": 0,
         "schedule_missing_streak": 0,
+        "evolution_interval_shifts": DEFAULT_EVOLUTION_INTERVAL_SHIFTS,
+        "shifts_since_evolution": 0,
+        "evolution_cycle": 0,
+        "last_evolution_at": None,
+        "last_evolution_note": None,
         "initialized_at": iso(now()),
         "updated_at": iso(now()),
         "last_run_id": None,
@@ -658,6 +682,454 @@ def presence_snapshot(scheduler_data: dict[str, Any] | None = None) -> dict[str,
 
 def human_present(scheduler_data: dict[str, Any] | None = None) -> bool:
     return bool(presence_snapshot(scheduler_data).get("present"))
+
+
+# ---------------------------------------------------------------------------
+# RSI self-improvement: self metrics, snapshots, verify, rollback
+# ---------------------------------------------------------------------------
+
+
+def tail_lines(path: Path, limit_bytes: int = EVENT_LOG_TAIL_BYTES) -> list[str]:
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - limit_bytes))
+            data = handle.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    lines = data.splitlines()
+    if size > limit_bytes and lines:
+        lines = lines[1:]
+    return lines
+
+
+def _is_markdown_separator(cells: list[str]) -> bool:
+    return bool(cells) and all(
+        re.fullmatch(r":?-{2,}:?", cell or "") for cell in cells
+    )
+
+
+def count_table_rows(path: Path) -> int:
+    """Count non-empty markdown table data rows (ignores headers/separators)."""
+
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0
+    rows = 0
+    for index, raw in enumerate(lines):
+        line = raw.strip()
+        if not line.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        if _is_markdown_separator(cells):
+            continue
+        next_line = lines[index + 1].strip() if index + 1 < len(lines) else ""
+        if next_line.startswith("|"):
+            next_cells = [cell.strip() for cell in next_line.strip("|").split("|")]
+            if _is_markdown_separator(next_cells):
+                continue
+        non_empty = sum(1 for cell in cells if cell)
+        if non_empty >= 2:
+            rows += 1
+    return rows
+
+
+def ledger_meta(path: Path) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "path": str(path.relative_to(PROJECT_ROOT)) if path.is_relative_to(PROJECT_ROOT) else str(path),
+        "exists": path.exists(),
+        "table_rows": 0,
+        "bytes": 0,
+        "updated_at": None,
+    }
+    if not path.exists():
+        return meta
+    try:
+        stat = path.stat()
+        meta["bytes"] = stat.st_size
+        meta["updated_at"] = iso(datetime.fromtimestamp(stat.st_mtime).astimezone())
+    except OSError:
+        pass
+    meta["table_rows"] = count_table_rows(path)
+    return meta
+
+
+def evolution_state(scheduler_data: dict[str, Any] | None = None) -> dict[str, Any]:
+    data = scheduler_data if scheduler_data is not None else load_scheduler()
+    try:
+        interval = int(data.get("evolution_interval_shifts") or DEFAULT_EVOLUTION_INTERVAL_SHIFTS)
+    except (TypeError, ValueError):
+        interval = DEFAULT_EVOLUTION_INTERVAL_SHIFTS
+    interval = max(1, interval)
+    try:
+        since = int(data.get("shifts_since_evolution", 0) or 0)
+    except (TypeError, ValueError):
+        since = 0
+    return {
+        "interval_shifts": interval,
+        "shifts_since": since,
+        "due": since >= interval,
+        "cycle": int(data.get("evolution_cycle", 0) or 0),
+        "last_evolution_at": data.get("last_evolution_at"),
+        "last_evolution_note": data.get("last_evolution_note"),
+        "self_metrics_file": str(SELF_METRICS_FILE),
+    }
+
+
+def compute_self_metrics(save: bool = False) -> dict[str, Any]:
+    scheduler = load_scheduler()
+    starts: dict[str, datetime] = {}
+    runs: list[dict[str, Any]] = []
+    for line in tail_lines(EVENT_LOG):
+        try:
+            event = json.loads(line)
+        except Exception:  # noqa: BLE001 - tolerate partial/legacy lines
+            continue
+        name = event.get("event")
+        if name == "run_start":
+            run_id = str(event.get("run_id") or "")
+            ts = parse_datetime(event.get("ts"))
+            if run_id and ts is not None:
+                starts[run_id] = ts
+        elif name == "run_end":
+            run_id = str(event.get("run_id") or "")
+            ts = parse_datetime(event.get("ts"))
+            started = starts.get(run_id)
+            duration = None
+            if ts is not None and started is not None:
+                seconds = int((ts - started).total_seconds())
+                if seconds >= 0:
+                    duration = seconds
+            runs.append(
+                {
+                    "run_id": run_id,
+                    "reason": event.get("reason"),
+                    "exit_code": event.get("exit_code"),
+                    "finished_at": event.get("ts"),
+                    "finished_dt": ts,
+                    "duration_seconds": duration,
+                }
+            )
+
+    recent = runs[-20:]
+    successes = sum(1 for run in recent if run.get("exit_code") == 0)
+    failures = len(recent) - successes
+    success_rate = round(successes / len(recent), 3) if recent else None
+    trailing_failures = 0
+    for run in reversed(runs):
+        if run.get("exit_code") == 0:
+            break
+        trailing_failures += 1
+    durations = [run["duration_seconds"] for run in recent if run.get("duration_seconds") is not None]
+    avg_duration = round(sum(durations) / len(durations), 1) if durations else None
+    cutoff = now() - timedelta(days=7)
+    shifts_7d = sum(
+        1 for run in runs if run.get("finished_dt") is not None and run["finished_dt"] >= cutoff
+    )
+    reasons: dict[str, int] = {}
+    for run in recent:
+        key = str(run.get("reason") or "unknown")
+        reasons[key] = reasons.get(key, 0) + 1
+
+    log_bytes_recent = 0
+    for run in recent:
+        run_id = str(run.get("run_id") or "")
+        if not run_id:
+            continue
+        try:
+            log_bytes_recent += (RUN_LOG_DIR / f"{run_id}.log").stat().st_size
+        except OSError:
+            pass
+
+    try:
+        todo_stats = todo_summary(load_todos())
+    except Exception:  # noqa: BLE001
+        todo_stats = {}
+
+    seen = scheduler.get("seen_replies", {}) if isinstance(scheduler.get("seen_replies"), dict) else {}
+    try:
+        current_replies = scan_replies()
+    except Exception:  # noqa: BLE001
+        current_replies = {}
+    pending_replies = sum(
+        1 for name, info in current_replies.items() if seen.get(name) != info["fingerprint"]
+    )
+
+    latest = load_json(DASHBOARD_LATEST_FILE, {})
+    latest = latest if isinstance(latest, dict) else {}
+    latest_metrics = latest.get("metrics", {}) if isinstance(latest.get("metrics"), dict) else {}
+    kpi_total = 0
+    kpi_met = 0
+    kpi_missing = 0
+    for record in latest_metrics.values():
+        if not isinstance(record, dict):
+            continue
+        kpi_total += 1
+        value = record.get("value")
+        target = record.get("target")
+        if value is None or target is None:
+            kpi_missing += 1
+            continue
+        try:
+            numeric_value = float(value)
+            numeric_target = float(target)
+        except (TypeError, ValueError):
+            kpi_missing += 1
+            continue
+        direction = str(record.get("direction") or "up").lower()
+        met = numeric_value >= numeric_target if direction == "up" else numeric_value <= numeric_target
+        if met:
+            kpi_met += 1
+
+    daemon = daemon_snapshot()
+    evolution = evolution_state(scheduler)
+    metrics = {
+        "shifts_total_logged": len(runs),
+        "shifts_recent": len(recent),
+        "shift_success_rate_recent": success_rate,
+        "shift_successes_recent": successes,
+        "shift_failures_recent": failures,
+        "trailing_failures": trailing_failures,
+        "avg_run_seconds_recent": avg_duration,
+        "shifts_last_7d": shifts_7d,
+        "wake_reasons_recent": reasons,
+        "last_run_id": scheduler.get("last_run_id"),
+        "last_run_exit": scheduler.get("last_run_exit"),
+        "last_run_finished_at": scheduler.get("last_run_finished_at"),
+        "schedule_missing_streak": int(scheduler.get("schedule_missing_streak", 0) or 0),
+        "daemon_running": bool(daemon.get("running")),
+        "daemon_stale": bool(daemon.get("stale")),
+        "daemon_heartbeat_age_seconds": daemon.get("heartbeat_age_seconds"),
+        "work_mode": normalize_work_mode(scheduler.get("work_mode")),
+        "todos_open": int(todo_stats.get("open", 0) or 0),
+        "todos_overdue": int(todo_stats.get("overdue", 0) or 0),
+        "todos_completed": int(todo_stats.get("completed", 0) or 0),
+        "pending_replies": pending_replies,
+        "report_count": len(list(REPORTS_DIR.glob("*.md"))),
+        "dashboard_metrics_total": kpi_total,
+        "dashboard_metrics_met": kpi_met,
+        "dashboard_metrics_missing_target": kpi_missing,
+        "dashboard_health": latest.get("health", {}),
+        "dashboard_updated_at": latest.get("updated_at"),
+        "run_log_bytes_recent": log_bytes_recent,
+        "shifts_since_evolution": evolution["shifts_since"],
+        "evolution_interval_shifts": evolution["interval_shifts"],
+        "evolution_due": evolution["due"],
+        "evolution_cycle": evolution["cycle"],
+        "last_evolution_at": evolution["last_evolution_at"],
+        "ledgers": {
+            "initiatives": ledger_meta(EXECUTION_DIR / "initiatives.md"),
+            "research": ledger_meta(RESEARCH_DIR / "README.md"),
+            "experiments": ledger_meta(EXPERIMENTS_DIR / "README.md"),
+            "evolution_proposals": ledger_meta(EVOLUTION_DIR / "proposals.md"),
+            "evolution_changelog": ledger_meta(EVOLUTION_DIR / "changelog.md"),
+        },
+    }
+    payload = {
+        "generated_at": iso(now()),
+        "version": VERSION,
+        "metrics": metrics,
+        "notes": [
+            "token/cost 与虚报完成率、调研引用准确率、实验胜率等质量指标需在 evolution 提案中人工抽样评估并写明口径。",
+            "run_log_bytes_recent 仅作成本代理指标，不等同于真实 token 用量。",
+        ],
+    }
+    if save:
+        try:
+            write_json_atomic(SELF_METRICS_FILE, payload)
+        except OSError as exc:
+            log_event("self_metrics_write_error", error=str(exc))
+    return payload
+
+
+def self_metrics_summary(payload: dict[str, Any] | None = None) -> str:
+    data = payload if payload is not None else compute_self_metrics(save=False)
+    metrics = data.get("metrics", {}) if isinstance(data, dict) else {}
+    rate = metrics.get("shift_success_rate_recent")
+    rate_text = "n/a" if rate is None else f"{rate:.0%}"
+    avg_duration = metrics.get("avg_run_seconds_recent")
+    avg_text = "n/a" if avg_duration is None else f"{avg_duration}s"
+    return (
+        f"近{metrics.get('shifts_recent', 0)}班成功率={rate_text} "
+        f"失败={metrics.get('shift_failures_recent', 0)} 连败={metrics.get('trailing_failures', 0)} "
+        f"平均耗时={avg_text} "
+        f"KPI达标={metrics.get('dashboard_metrics_met', 0)}/{metrics.get('dashboard_metrics_total', 0)} "
+        f"逾期待办={metrics.get('todos_overdue', 0)} 漏设={metrics.get('schedule_missing_streak', 0)} "
+        f"距自我迭代={max(0, int(metrics.get('evolution_interval_shifts', 1)) - int(metrics.get('shifts_since_evolution', 0)))}班"
+    )
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def evolution_snapshot(label: str | None = None) -> dict[str, Any]:
+    EVOLUTION_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    safe_label = re.sub(r"[^A-Za-z0-9._-]+", "-", str(label or "").strip())[:48].strip("-")
+    base = now().strftime("%Y%m%dT%H%M%S")
+    snapshot_id = base + (f"-{safe_label}" if safe_label else "")
+    dest = EVOLUTION_BACKUP_DIR / snapshot_id
+    suffix = 2
+    while dest.exists():
+        dest = EVOLUTION_BACKUP_DIR / f"{snapshot_id}-{suffix}"
+        suffix += 1
+    snapshot_id = dest.name
+    files_root = dest / "files"
+    entries: list[dict[str, Any]] = []
+    ignore = shutil.ignore_patterns(".DS_Store", "__pycache__", "*.pyc", "*.pyo")
+    for relative in SELF_RESOURCE_PATHS:
+        source = OPENCODE_DIR / relative
+        if not source.exists():
+            continue
+        target = files_root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if source.is_dir():
+            shutil.copytree(source, target, ignore=ignore)
+            entries.append({"path": relative, "type": "dir"})
+        else:
+            shutil.copy2(source, target)
+            entries.append(
+                {
+                    "path": relative,
+                    "type": "file",
+                    "sha256": _sha256_file(source),
+                }
+            )
+    manifest = {
+        "id": snapshot_id,
+        "created_at": iso(now()),
+        "version": VERSION,
+        "project_root": str(PROJECT_ROOT),
+        "opencode_dir": str(OPENCODE_DIR),
+        "files": entries,
+    }
+    write_json_atomic(dest / "manifest.json", manifest)
+    write_json_atomic(
+        EVOLUTION_BACKUP_DIR / "latest.json",
+        {"id": snapshot_id, "created_at": manifest["created_at"]},
+    )
+    log_event("evolution_snapshot", snapshot_id=snapshot_id, files=[entry["path"] for entry in entries])
+    return manifest
+
+
+def evolution_latest_snapshot_id() -> str | None:
+    latest = load_json(EVOLUTION_BACKUP_DIR / "latest.json", {})
+    if isinstance(latest, dict) and latest.get("id"):
+        candidate = EVOLUTION_BACKUP_DIR / str(latest["id"])
+        if candidate.is_dir():
+            return str(latest["id"])
+    candidates = sorted(
+        (path for path in EVOLUTION_BACKUP_DIR.glob("*") if path.is_dir()),
+        key=lambda path: path.name,
+    )
+    return candidates[-1].name if candidates else None
+
+
+def evolution_verify() -> dict[str, Any]:
+    checks: list[dict[str, Any]] = []
+
+    def check(name: str, ok: bool, detail: str = "") -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    agent_file = OPENCODE_DIR / "agents" / "edward.md"
+    agent_text = ""
+    try:
+        agent_text = agent_file.read_text(encoding="utf-8")
+    except OSError:
+        pass
+    check("agent_file", agent_file.is_file(), str(agent_file))
+    check("agent_research_section", "## 自主调研与迭代机制" in agent_text)
+    check("agent_rsi_section", "## 自我迭代（RSI）机制" in agent_text)
+
+    for relative in (
+        "templates/execution/initiatives.md",
+        "templates/execution/research/README.md",
+        "templates/execution/experiments/README.md",
+        "templates/execution/evolution/README.md",
+        "templates/execution/evolution/proposals.md",
+        "templates/execution/evolution/changelog.md",
+    ):
+        path = OPENCODE_DIR / relative
+        check(f"template:{relative}", path.is_file(), str(path))
+
+    script = OPENCODE_DIR / "scripts" / "edward.py"
+    if script.is_file():
+        try:
+            compile(script.read_text(encoding="utf-8"), str(script), "exec")
+            check("script_syntax", True, "syntax ok")
+        except SyntaxError as exc:
+            check("script_syntax", False, str(exc))
+    else:
+        check("script_syntax", False, f"missing: {script}")
+
+    return {
+        "ok": all(item["ok"] for item in checks),
+        "generated_at": iso(now()),
+        "checks": checks,
+    }
+
+
+def evolution_rollback(snapshot_id: str | None = None) -> dict[str, Any]:
+    target_id = snapshot_id or evolution_latest_snapshot_id()
+    if not target_id:
+        raise ValueError("没有可用的自我迭代快照；请先运行 edward evolution snapshot")
+    snapshot_dir = EVOLUTION_BACKUP_DIR / target_id
+    manifest = load_json(snapshot_dir / "manifest.json", {})
+    if not isinstance(manifest, dict) or not manifest.get("files"):
+        raise ValueError(f"快照无效或缺少 manifest: {target_id}")
+    restored: list[str] = []
+    for entry in manifest.get("files", []):
+        if not isinstance(entry, dict) or not entry.get("path"):
+            continue
+        relative = Path(str(entry["path"]))
+        if relative.is_absolute() or ".." in relative.parts:
+            continue
+        backup = snapshot_dir / "files" / relative
+        if not backup.exists():
+            continue
+        target = OPENCODE_DIR / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if backup.is_dir():
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(backup, target)
+        else:
+            shutil.copy2(backup, target)
+        restored.append(str(relative))
+    verify = evolution_verify()
+    log_event(
+        "evolution_rollback",
+        snapshot_id=target_id,
+        restored=restored,
+        verify_ok=bool(verify.get("ok")),
+    )
+    return {
+        "ok": bool(verify.get("ok")),
+        "snapshot_id": target_id,
+        "restored": restored,
+        "verify": verify,
+    }
+
+
+def evolution_done(note: str | None = None) -> dict[str, Any]:
+    timestamp = iso(now())
+
+    def mutate(data: dict[str, Any]) -> None:
+        data["shifts_since_evolution"] = 0
+        data["evolution_cycle"] = int(data.get("evolution_cycle", 0) or 0) + 1
+        data["last_evolution_at"] = timestamp
+        if note:
+            data["last_evolution_note"] = str(note)[:500]
+
+    update_scheduler(mutate)
+    log_event("evolution_done", note=note)
+    return load_scheduler()
 
 
 def earliest_open_todo_due() -> datetime | None:
@@ -1930,6 +2402,8 @@ def ensure_dirs() -> None:
         AUTOMATION_DIR,
         RESEARCH_DIR,
         EXPERIMENTS_DIR,
+        EVOLUTION_DIR,
+        EVOLUTION_BACKUP_DIR,
         CODEX_DIR,
         KNOWLEDGE_DIR / "domain",
         KNOWLEDGE_DIR / "references",
@@ -2419,7 +2893,9 @@ def build_prompt(
         "edward/execution/team.yaml、current_state.md、edward/execution/todos.json、"
         "notebook.md、相关 knowledge、edward/execution/initiatives.md、"
         "edward/execution/research/README.md、"
-        "edward/execution/experiments/README.md 和最近一份 report，判断当前阶段并推进本班次工作。\n"
+        "edward/execution/experiments/README.md、edward/execution/evolution/README.md、"
+        "edward/execution/evolution/proposals.md、edward/execution/evolution/changelog.md"
+        " 和最近一份 report，判断当前阶段并推进本班次工作。\n"
         "\n"
         + team_prompt_summary()
         + "\n"
@@ -2435,6 +2911,8 @@ def build_prompt(
         "这是硬性班次契约，必须显式声明，不得依赖调度器默认值。"
         "若待办最早截止早于默认唤醒，优先按待办截止时间安排。\n"
         "6. 如果目标达成，使用独立 final-report 模板写 reports/final-<EDWARD_RUN_ID>.md，并等待人类在 report-reply 验收。\n"
+        "7. 自我迭代（RSI）：按下方自检要求维护 edward/execution/evolution/proposals.md 与 changelog.md；"
+        "本班次若为自我迭代复盘班次，收工前运行 `edward evolution done` 登记完成并按需更新 `edward evolution metrics`。\n"
     )
 
     daemon_line = daemon_alive_for_prompt()
@@ -2469,12 +2947,36 @@ def build_prompt(
         "把发现转成绑定 KPI 的假设与实验并记录来源/日期/置信度；未达标不得宣称完成，"
         "同一路线连续失败 2 次必须换手段/备选路线，持续迭代直到目标达成或升级人类决策。"
     )
+    evolution = evolution_state(scheduler_data)
+    try:
+        self_metrics_line = self_metrics_summary(compute_self_metrics(save=False))
+    except Exception:  # noqa: BLE001 - metrics must not break prompt building
+        self_metrics_line = None
+    if self_metrics_line:
+        guard_lines.append(f"- 自身KPI快照：{self_metrics_line}")
+    guard_lines.append(
+        "- 自我迭代 RSI（强制）：定期复盘自身表现并安全改进自己：`edward evolution metrics` 看自身KPI → "
+        "在 edward/execution/evolution/proposals.md 写清证据/基线/目标/单变量改动/风险回滚 → "
+        "受保护自身资源（agents/edward.md、templates、skills、scripts/edward.py）改动必须先获人类批准并 "
+        "`edward evolution snapshot` → 实施 → `edward evolution verify` 必须通过 → canary 观察 2-3 班 → "
+        "有效则写 changelog 推广，无效则 `edward evolution rollback` 并记录教训；禁止无指标/凭感觉改自己。"
+    )
+    if evolution["due"]:
+        guard_lines.append(
+            f"- 本班次自我迭代复盘到期（已 {evolution['shifts_since']}/{evolution['interval_shifts']} 班）："
+            "必须读 evolution/README.md、proposals.md、changelog.md 与 self-metrics.json，"
+            "找出一个影响目标达成的自身瓶颈，至少产出/更新一条提案并执行安全流程（未获人类批准的受保护改动先走审批）；"
+            "收工前运行 `edward evolution done`。"
+        )
     missing_ledgers = [
         name
         for name, path in (
             ("edward/execution/initiatives.md", EXECUTION_DIR / "initiatives.md"),
             ("edward/execution/research/README.md", RESEARCH_DIR / "README.md"),
             ("edward/execution/experiments/README.md", EXPERIMENTS_DIR / "README.md"),
+            ("edward/execution/evolution/README.md", EVOLUTION_DIR / "README.md"),
+            ("edward/execution/evolution/proposals.md", EVOLUTION_DIR / "proposals.md"),
+            ("edward/execution/evolution/changelog.md", EVOLUTION_DIR / "changelog.md"),
         )
         if not path.exists()
     ]
@@ -2580,6 +3082,8 @@ def run_agent(
             "EDWARD_AUTOMATION_DIR": str(AUTOMATION_DIR),
             "EDWARD_RESEARCH_DIR": str(RESEARCH_DIR),
             "EDWARD_EXPERIMENTS_DIR": str(EXPERIMENTS_DIR),
+            "EDWARD_EVOLUTION_DIR": str(EVOLUTION_DIR),
+            "EDWARD_SELF_METRICS_FILE": str(SELF_METRICS_FILE),
             "EDWARD_TOOLS_DIR": str(TOOLS_DIR),
             "EDWARD_TEAM_FILE": str(TEAM_FILE),
             "EDWARD_TEAM_STATUS": team_effective_status(load_team()),
@@ -2727,6 +3231,13 @@ def apply_run_result(result: RunResult, revision_before: int) -> None:
         data["last_run_finished_at"] = result.finished_at
         data["last_run_exit"] = result.exit_code
         data["last_wake_reason"] = result.reason
+
+        last_evolution = parse_datetime(data.get("last_evolution_at"))
+        run_started = parse_datetime(result.started_at)
+        if last_evolution is not None and run_started is not None and last_evolution >= run_started:
+            data["shifts_since_evolution"] = 0
+        else:
+            data["shifts_since_evolution"] = int(data.get("shifts_since_evolution", 0) or 0) + 1
 
         revision_after = int(data.get("schedule_revision", 0))
         scheduled = revision_after != revision_before
@@ -3449,6 +3960,90 @@ def cmd_presence(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_evolution(args: argparse.Namespace) -> int:
+    sub = getattr(args, "evolution_command", None)
+    if sub == "metrics":
+        no_save = bool(getattr(args, "no_save", False))
+        payload = compute_self_metrics(save=not no_save)
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+        metrics = payload.get("metrics", {})
+        print(f"自我 KPI 快照: {payload['generated_at']} (v{payload['version']})")
+        print(f"  {self_metrics_summary(payload)}")
+        ledgers = metrics.get("ledgers", {})
+        print(
+            "  台账条目: "
+            f"initiatives={ledgers.get('initiatives', {}).get('table_rows', 0)} "
+            f"research={ledgers.get('research', {}).get('table_rows', 0)} "
+            f"experiments={ledgers.get('experiments', {}).get('table_rows', 0)} "
+            f"proposals={ledgers.get('evolution_proposals', {}).get('table_rows', 0)} "
+            f"changelog={ledgers.get('evolution_changelog', {}).get('table_rows', 0)}"
+        )
+        heartbeat_age = metrics.get("daemon_heartbeat_age_seconds")
+        heartbeat_text = "n/a" if heartbeat_age is None else f"{heartbeat_age}s"
+        print(
+            f"  稳定性: daemon={'running' if metrics.get('daemon_running') else 'stopped'} "
+            f"stale={metrics.get('daemon_stale')} "
+            f"heartbeat_age={heartbeat_text} "
+            f"pending_replies={metrics.get('pending_replies', 0)}"
+        )
+        print(
+            f"  自我迭代: cycle={metrics.get('evolution_cycle', 0)} "
+            f"since={metrics.get('shifts_since_evolution', 0)}/{metrics.get('evolution_interval_shifts', 1)} "
+            f"due={'yes' if metrics.get('evolution_due') else 'no'} "
+            f"last={metrics.get('last_evolution_at') or '—'}"
+        )
+        print(f"  已保存: {SELF_METRICS_FILE}" if not no_save else "  未保存（--no-save）")
+        return 0
+
+    if sub == "snapshot":
+        manifest = evolution_snapshot(getattr(args, "label", None))
+        print(f"已创建自我迭代快照: {manifest['id']}")
+        print(f"路径: {EVOLUTION_BACKUP_DIR / manifest['id']}")
+        print("已备份: " + ", ".join(str(item.get("path")) for item in manifest.get("files", [])))
+        return 0
+
+    if sub == "verify":
+        result = evolution_verify()
+        if getattr(args, "json", False):
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(f"自我迭代自检: {'PASS' if result['ok'] else 'FAIL'}")
+            for item in result.get("checks", []):
+                mark = "✓" if item.get("ok") else "✗"
+                detail = f"  {item.get('detail')}" if item.get("detail") else ""
+                print(f"  {mark} {item.get('name')}{detail}")
+        return 0 if result.get("ok") else 1
+
+    if sub == "rollback":
+        try:
+            result = evolution_rollback(getattr(args, "snapshot_id", None))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[edward] 回滚失败: {exc}", file=sys.stderr)
+            return 1
+        if getattr(args, "json", False):
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(f"已回滚到快照: {result['snapshot_id']}")
+            print("已恢复: " + (", ".join(result.get("restored", [])) or "（无）"))
+            print(f"回滚后自检: {'PASS' if result.get('ok') else 'FAIL'}")
+        return 0 if result.get("ok") else 1
+
+    if sub == "done":
+        data = evolution_done(getattr(args, "note", None))
+        print(
+            "已登记本轮自我迭代完成: "
+            f"cycle={data.get('evolution_cycle')} "
+            f"last_evolution_at={data.get('last_evolution_at')} "
+            f"shifts_since_evolution={data.get('shifts_since_evolution')}"
+        )
+        return 0
+
+    print("[edward] 未知 evolution 子命令", file=sys.stderr)
+    return 2
+
+
 def cmd_pause(args: argparse.Namespace) -> int:
     update_scheduler(lambda data: data.__setitem__("paused", True))
     print("Edward 调度已暂停。")
@@ -3519,7 +4114,9 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     work_mode = normalize_work_mode(scheduler.get("work_mode"))
     presence_state = presence_snapshot(scheduler)
+    evolution = evolution_state(scheduler)
     payload = {
+        "evolution": evolution,
         "project_root": str(PROJECT_ROOT),
         "edward_root": str(EDWARD_ROOT),
         "initialized": (EXECUTION_DIR / "goal.md").exists(),
@@ -3577,6 +4174,13 @@ def cmd_status(args: argparse.Namespace) -> int:
         f" presence={'yes' if presence_state.get('present') else 'no'}"
         f" source={presence_state.get('source') or '—'}"
         f" ttl={presence_state.get('ttl_seconds')}s"
+    )
+    print(
+        f"  self-improve: every {evolution['interval_shifts']} shifts"
+        f" since={evolution['shifts_since']}"
+        f" due={'yes' if evolution['due'] else 'no'}"
+        f" cycle={evolution['cycle']}"
+        f" last={evolution.get('last_evolution_at') or '—'}"
     )
     print(
         "  next wake: "
@@ -4437,6 +5041,7 @@ def ui_status_payload() -> dict[str, Any]:
         "paused": bool(scheduler.get("paused")),
         "work_mode": normalize_work_mode(scheduler.get("work_mode")),
         "presence": presence_snapshot(scheduler),
+        "evolution": evolution_state(scheduler),
         "schedule_source": scheduler.get("schedule_source"),
         "default_interval_minutes": scheduler.get("default_interval_minutes", DEFAULT_INTERVAL_MINUTES),
         "wake_on_reply": bool(scheduler.get("wake_on_reply", True)),
@@ -6275,6 +6880,33 @@ def build_parser() -> argparse.ArgumentParser:
     presence_parser.add_argument("--source", default="cli", help="心跳来源标识，默认 cli")
     presence_parser.add_argument("--json", action="store_true", help="输出 JSON")
     presence_parser.set_defaults(func=cmd_presence)
+
+    evolution_parser = subparsers.add_parser(
+        "evolution", help="自我迭代（RSI）：自身KPI / 快照 / 自检 / 回滚 / 周期完成"
+    )
+    evolution_sub = evolution_parser.add_subparsers(dest="evolution_command", required=True)
+
+    evo_metrics = evolution_sub.add_parser("metrics", help="计算并保存自身 KPI 快照 self-metrics.json")
+    evo_metrics.add_argument("--json", action="store_true", help="输出 JSON")
+    evo_metrics.add_argument("--no-save", dest="no_save", action="store_true", help="只计算不写入文件")
+    evo_metrics.set_defaults(func=cmd_evolution)
+
+    evo_snapshot = evolution_sub.add_parser("snapshot", help="备份受保护自身资源，供回滚")
+    evo_snapshot.add_argument("--label", help="快照标签，建议用提案 ID")
+    evo_snapshot.set_defaults(func=cmd_evolution)
+
+    evo_verify = evolution_sub.add_parser("verify", help="校验自身资源完整性/脚本语法/关键章节")
+    evo_verify.add_argument("--json", action="store_true", help="输出 JSON")
+    evo_verify.set_defaults(func=cmd_evolution)
+
+    evo_rollback = evolution_sub.add_parser("rollback", help="回滚到指定或最近一次自身资源快照")
+    evo_rollback.add_argument("snapshot_id", nargs="?", help="快照 ID，缺省用最近一次")
+    evo_rollback.add_argument("--json", action="store_true", help="输出 JSON")
+    evo_rollback.set_defaults(func=cmd_evolution)
+
+    evo_done = evolution_sub.add_parser("done", help="登记本轮自我迭代完成并重置复盘周期")
+    evo_done.add_argument("--note", help="本轮自我迭代摘要")
+    evo_done.set_defaults(func=cmd_evolution)
 
     pause_parser = subparsers.add_parser("pause", help="暂停调度")
     pause_parser.set_defaults(func=cmd_pause)

@@ -36,4 +36,7 @@
 | 修改目标 | 是 | `report-reply` |
 | 生产部署 | 是 | `report-reply` |
 | 删除数据 | 是 | `report-reply` |
+| 修改 Edward 受保护自身资源（`.opencode/agents/edward.md`、`templates/`、`skills/`、`scripts/edward.py` 等） | 是 | `report-reply` |
+| 自主低风险自我迭代（执行域策略/知识/台账/recipe/collector） | 否 | 记录 `evolution/proposals.md` 与 `changelog.md` |
+| 验证失败/回归时回滚自身资源 | 否（立即回滚并记录） | `evolution/changelog.md` |
 | 日常开发 / 测试 | 否 | 记录在 report |
