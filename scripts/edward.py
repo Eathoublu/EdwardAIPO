@@ -125,6 +125,8 @@ DASHBOARD_DATA_DIR = DASHBOARD_DIR / "data"
 DASHBOARD_HISTORY_DIR = DASHBOARD_DATA_DIR / "history"
 DASHBOARD_LATEST_FILE = DASHBOARD_DATA_DIR / "latest.json"
 AUTOMATION_DIR = EXECUTION_DIR / "automation"
+RESEARCH_DIR = EXECUTION_DIR / "research"
+EXPERIMENTS_DIR = EXECUTION_DIR / "experiments"
 CODEX_DIR = EDWARD_ROOT / "codex"
 KNOWLEDGE_DIR = EDWARD_ROOT / "knowledge"
 
@@ -244,6 +246,8 @@ ARTIFACT_MAP = {
     "execution/dashboard/collectors/README.md": DASHBOARD_DIR / "collectors" / "README.md",
     "execution/automation/README.md": AUTOMATION_DIR / "README.md",
     "execution/automation/example_recipe.json": AUTOMATION_DIR / "example_recipe.json",
+    "execution/research/README.md": RESEARCH_DIR / "README.md",
+    "execution/experiments/README.md": EXPERIMENTS_DIR / "README.md",
     "codex/index.md": CODEX_DIR / "index.md",
     "codex/constraints.md": CODEX_DIR / "constraints.md",
     "knowledge/index.md": KNOWLEDGE_DIR / "index.md",
@@ -1920,6 +1924,8 @@ def ensure_dirs() -> None:
         DASHBOARD_DATA_DIR,
         DASHBOARD_HISTORY_DIR,
         AUTOMATION_DIR,
+        RESEARCH_DIR,
+        EXPERIMENTS_DIR,
         CODEX_DIR,
         KNOWLEDGE_DIR / "domain",
         KNOWLEDGE_DIR / "references",
@@ -2407,7 +2413,8 @@ def build_prompt(
     intro += (
         "\n请读取 edward/codex/index.md、goal.md、plan.md、"
         "edward/execution/team.yaml、current_state.md、edward/execution/todos.json、"
-        "notebook.md、相关 knowledge 和最近一份 report，判断当前阶段并推进本班次工作。\n"
+        "notebook.md、相关 knowledge、edward/execution/research/README.md、"
+        "edward/execution/experiments/README.md 和最近一份 report，判断当前阶段并推进本班次工作。\n"
         "\n"
         + team_prompt_summary()
         + "\n"
@@ -2416,7 +2423,7 @@ def build_prompt(
         "1. 更新 edward/execution/current_state.md（自然语言，不要写调度解析格式）。\n"
         "2. 更新 edward/execution/todos.json：完成项 done、进行项 in_progress、新增需求登记，"
         "状态变更统一通过 CLI 写入，避免手改 JSON 造成损坏。\n"
-        "3. 写 edward/execution/reports/<EDWARD_RUN_ID>.md，包含进度、完成情况、阻塞项、待决策项。\n"
+        "3. 写 edward/execution/reports/<EDWARD_RUN_ID>.md，包含进度、完成情况、调研与实验摘要、阻塞项、待决策项。\n"
         "4. 核对团队协议：若本次批准或修改了 team.yaml，运行 `edward team approve` / `edward team sync`，"
         "并安排下一班次重新加载团队；未通过启动闸门时不得开展实质工作。\n"
         "5. 用 python3 .opencode/scripts/edward.py schedule --in <时长> 或 --at <时间> 声明下次唤醒；"
@@ -2445,6 +2452,26 @@ def build_prompt(
         "- 数据自动刷新：守护进程按 collect_interval_minutes 自动采集，"
         "上工先看 dashboard/data/latest.json 是否新鲜，失败项必须在本班次修。"
     )
+    guard_lines.append(
+        "- 自主调研与迭代（强制）：先查自有知识（knowledge / notebook / research / experiments），"
+        "信息不足或需要最新外部信息时主动 websearch/webfetch（竞品分析、学术研究、官方文档、行业趋势），"
+        "把发现转成绑定 KPI 的假设与实验并记录来源/日期/置信度；未达标不得宣称完成，"
+        "同一路线连续失败 2 次必须换手段/备选路线，持续迭代直到目标达成或升级人类决策。"
+    )
+    missing_ledgers = [
+        name
+        for name, path in (
+            ("edward/execution/research/README.md", RESEARCH_DIR / "README.md"),
+            ("edward/execution/experiments/README.md", EXPERIMENTS_DIR / "README.md"),
+        )
+        if not path.exists()
+    ]
+    if missing_ledgers:
+        guard_lines.append(
+            "- 台账补齐：缺少 "
+            + "、".join(missing_ledgers)
+            + "，本班次先复制 .opencode/templates/execution/ 下对应模板初始化，再继续调研与实验。"
+        )
     overdue = int(todo_stats.get("overdue", 0) or 0)
     if overdue:
         guard_lines.append(
@@ -2539,6 +2566,8 @@ def run_agent(
             "EDWARD_SCHEDULER": str(SCHEDULER_FILE),
             "EDWARD_EXECUTION_DIR": str(EXECUTION_DIR),
             "EDWARD_AUTOMATION_DIR": str(AUTOMATION_DIR),
+            "EDWARD_RESEARCH_DIR": str(RESEARCH_DIR),
+            "EDWARD_EXPERIMENTS_DIR": str(EXPERIMENTS_DIR),
             "EDWARD_TOOLS_DIR": str(TOOLS_DIR),
             "EDWARD_TEAM_FILE": str(TEAM_FILE),
             "EDWARD_TEAM_STATUS": team_effective_status(load_team()),

@@ -26,3 +26,5 @@
 - 新发现先写 `explorations/`，注明来源、日期、置信度。
 - 经过验证的内容再提炼到 `architecture.md` 或 `domain/`。
 - 人给的原始资料保持原样，不覆盖。
+- 外部调研（竞品/论文/官方文档）先记入 `edward/execution/research/README.md`，验证后再提炼进知识域；
+  失败与证伪写入 `edward/execution/experiments/README.md` 与 `lessons.md`。
