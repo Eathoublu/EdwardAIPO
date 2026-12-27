@@ -224,6 +224,9 @@ EXECUTION_DOCS = {
     "notebook": ("Notebook · 长期记忆", EXECUTION_DIR / "notebook.md"),
     "goal": ("目标 Goal", EXECUTION_DIR / "goal.md"),
     "plan": ("计划 Plan", EXECUTION_DIR / "plan.md"),
+    "initiatives": ("举措论证 Initiatives", EXECUTION_DIR / "initiatives.md"),
+    "research": ("调研台账 Research", RESEARCH_DIR / "README.md"),
+    "experiments": ("实验台账 Experiments", EXPERIMENTS_DIR / "README.md"),
     "current_state": ("当前状态", EXECUTION_DIR / "current_state.md"),
 }
 
@@ -248,6 +251,7 @@ ARTIFACT_MAP = {
     "execution/automation/example_recipe.json": AUTOMATION_DIR / "example_recipe.json",
     "execution/research/README.md": RESEARCH_DIR / "README.md",
     "execution/experiments/README.md": EXPERIMENTS_DIR / "README.md",
+    "execution/initiatives.md": EXECUTION_DIR / "initiatives.md",
     "codex/index.md": CODEX_DIR / "index.md",
     "codex/constraints.md": CODEX_DIR / "constraints.md",
     "knowledge/index.md": KNOWLEDGE_DIR / "index.md",
@@ -2413,7 +2417,8 @@ def build_prompt(
     intro += (
         "\n请读取 edward/codex/index.md、goal.md、plan.md、"
         "edward/execution/team.yaml、current_state.md、edward/execution/todos.json、"
-        "notebook.md、相关 knowledge、edward/execution/research/README.md、"
+        "notebook.md、相关 knowledge、edward/execution/initiatives.md、"
+        "edward/execution/research/README.md、"
         "edward/execution/experiments/README.md 和最近一份 report，判断当前阶段并推进本班次工作。\n"
         "\n"
         + team_prompt_summary()
@@ -2453,6 +2458,12 @@ def build_prompt(
         "上工先看 dashboard/data/latest.json 是否新鲜，失败项必须在本班次修。"
     )
     guard_lines.append(
+        "- 举措论证（强制）：确认人类想做什么与目标后，禁止拍脑袋/编造举措或方案；"
+        "必须先做自有知识+内部数据+外部调研（竞品/学术/官方文档/趋势），给出至少 3 个备选方案+不做基线，"
+        "按 KPI 影响/证据等级/成本/风险/回滚/依赖冷静评估，写入 edward/execution/initiatives.md 并交人类评审；"
+        "没有证据与验证计划不得进入实施，目标/约束/关键事实变化要重新论证。"
+    )
+    guard_lines.append(
         "- 自主调研与迭代（强制）：先查自有知识（knowledge / notebook / research / experiments），"
         "信息不足或需要最新外部信息时主动 websearch/webfetch（竞品分析、学术研究、官方文档、行业趋势），"
         "把发现转成绑定 KPI 的假设与实验并记录来源/日期/置信度；未达标不得宣称完成，"
@@ -2461,6 +2472,7 @@ def build_prompt(
     missing_ledgers = [
         name
         for name, path in (
+            ("edward/execution/initiatives.md", EXECUTION_DIR / "initiatives.md"),
             ("edward/execution/research/README.md", RESEARCH_DIR / "README.md"),
             ("edward/execution/experiments/README.md", EXPERIMENTS_DIR / "README.md"),
         )
